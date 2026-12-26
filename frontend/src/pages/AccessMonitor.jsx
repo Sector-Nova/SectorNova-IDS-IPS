@@ -1,0 +1,258 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
+import client from "../api/client";
+import "./access-monitor.css";
+import "./access-monitor-overrides.css";
+
+const NETWORK_LABELS = {
+  lan: "Same network",
+  "other-subnet": "Different network (routed)",
+  "vm-host-only": "Host-Only",
+  "vm-bridged": "Bridged",
+  "vm-nat": "Behind NAT",
+  docker: "Docker",
+  vpn: "VPN",
+  wifi: "Wi-Fi",
+  ethernet: "Ethernet",
+  public: "Public",
+  loopback: "Loopback",
+  "link-local": "Link-Local",
+  unknown: "Unknown",
+  "tunnel-public": "Public tunnel",
+};
+
+const VIA_LABELS = {
+  direct: "Direct",
+  cloudflare: "Cloudflare",
+  ngrok: "ngrok",
+  tailscale: "Tailscale",
+};
+
+function downloadCsv(rows) {
+  const columns = [
+    "client_ip", "last_peer_ip", "via_tunnel", "tunnel_hostname", "country",
+    "network_type", "interfaces_seen_on", "user_agents", "last_dest_ip",
+    "last_dest_port", "first_seen", "last_seen", "total_requests", "packets",
+    "ports_touched", "failed_logins", "status", "risk_score", "layers_seen",
+  ];
+  const csv = [
+    columns.join(","),
+    ...rows.map((row) => columns.map((key) => {
+      const value = Array.isArray(row[key]) ? row[key].join("; ") : row[key] ?? "";
+      return `"${String(value).replaceAll('"', '""')}"`;
+    }).join(",")),
+  ].join("\r\n");
+  const url = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "sectornova-visitors.csv";
+  link.click();
+  URL.revokeObjectURL(url);
+}
+
+function describeRefreshError(section, error) {
+  const status = error?.response?.status;
+  const detail = error?.response?.data?.detail;
+  return `${section}${status ? ` (${status})` : ""}${detail ? `: ${detail}` : ""}`;
+}
+
+function BarChart({ title, rows, labelKey, valueKey }) {
+  const max = Math.max(1, ...rows.map((row) => Number(row[valueKey] || 0)));
+  return <section className="panel access-chart">
+    <div className="eyebrow">{title}</div>
+    {!rows.length && <p className="muted">No events recorded yet.</p>}
+    {rows.slice(0, 7).map((row) => <div className="access-chart-row" key={row[labelKey] || "unknown"}>
+      <span>{NETWORK_LABELS[row[labelKey]] || row[labelKey] || "Unknown"}</span>
+      <div className="access-chart-track"><i style={{ width: `${Math.max(3, (Number(row[valueKey] || 0) / max) * 100)}%` }} /></div>
+      <b>{row[valueKey]}</b>
+    </div>)}
+  </section>;
+}
+
+export default function AccessMonitor() {
+  const [visitors, setVisitors] = useState([]);
+  const [activity, setActivity] = useState([]);
+  const [interfaces, setInterfaces] = useState([]);
+  const [networkStats, setNetworkStats] = useState({ visitors_by_network: [], requests_by_interface: [] });
+  const [diagnostics, setDiagnostics] = useState(null);
+  const [filters, setFilters] = useState({
+    network_type: "", via_tunnel: "", interface: "", ip_version: "", status: "", hours: "24",
+  });
+  const [search, setSearch] = useState("");
+  const [selectedIp, setSelectedIp] = useState("");
+  const [detail, setDetail] = useState(null);
+  const [page, setPage] = useState(0);
+  const [notice, setNotice] = useState("");
+  const [connected, setConnected] = useState(false);
+  const pageSize = 25;
+
+  const refresh = useCallback(async () => {
+    const params = new URLSearchParams();
+    if (filters.network_type) params.set("network_type", filters.network_type);
+    if (filters.via_tunnel) params.set("via_tunnel", filters.via_tunnel);
+    if (filters.interface) params.set("interface", filters.interface);
+    if (filters.ip_version) params.set("ip_version", filters.ip_version);
+    if (filters.status) params.set("status", filters.status);
+    if (filters.hours) params.set("since", String(Date.now() / 1000 - Number(filters.hours) * 3600));
+    const query = params.toString();
+    const results = await Promise.allSettled([
+      client.get(`/api/admin/access/visitors${query ? `?${query}` : ""}`),
+      client.get("/api/admin/access/interfaces"),
+      client.get("/api/admin/access/stats-by-network"),
+      client.get("/api/admin/access/network-activity?limit=100"),
+    ]);
+    const failures = [];
+    if (results[0].status === "fulfilled") setVisitors(results[0].value.data);
+    else failures.push(describeRefreshError("visitors", results[0].reason));
+    if (results[1].status === "fulfilled") setInterfaces(results[1].value.data);
+    else failures.push(describeRefreshError("interfaces", results[1].reason));
+    if (results[2].status === "fulfilled") setNetworkStats(results[2].value.data);
+    else failures.push(describeRefreshError("network statistics", results[2].reason));
+    if (results[3].status === "fulfilled") setActivity(results[3].value.data);
+    else failures.push(describeRefreshError("network activity", results[3].reason));
+    setNotice(failures.length ? `Live refresh failed: ${failures.join("; ")}` : "");
+  }, [filters]);
+
+  useEffect(() => {
+    refresh().catch(() => setNotice("Could not load visitor data. Check admin authorization and the server logs."));
+  }, [refresh]);
+
+  useEffect(() => {
+    let active = true;
+    let socket;
+    let retry;
+    let refreshTimer;
+    const connect = () => {
+      if (!active) return;
+      const url = new URL("/api/ws/access", window.location.href);
+      url.protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+      url.searchParams.set("token", localStorage.getItem("admin_access_token") || "");
+      socket = new WebSocket(url.toString());
+      socket.onopen = () => { if (active) setConnected(true); };
+      socket.onmessage = () => {
+        window.clearTimeout(refreshTimer);
+        refreshTimer = window.setTimeout(async () => {
+          try {
+            await refresh();
+            if (selectedIp) {
+              const { data } = await client.get(
+                `/api/admin/access/visitors/${encodeURIComponent(selectedIp)}`,
+              );
+              setDetail(data);
+            }
+          } catch (error) {
+            setNotice(error.response?.data?.detail || "Live visitor refresh failed.");
+          }
+        }, 200);
+      };
+      socket.onclose = () => {
+        if (!active) return;
+        setConnected(false);
+        retry = window.setTimeout(connect, 3000);
+      };
+      socket.onerror = () => socket.close();
+    };
+    connect();
+    return () => {
+      active = false;
+      window.clearTimeout(retry);
+      window.clearTimeout(refreshTimer);
+      if (socket) socket.close();
+    };
+  }, [refresh, selectedIp]);
+
+  useEffect(() => {
+    if (!selectedIp) {
+      setDetail(null);
+      return;
+    }
+    client.get(`/api/admin/access/visitors/${encodeURIComponent(selectedIp)}`)
+      .then(({ data }) => setDetail(data))
+      .catch(() => setDetail(null));
+  }, [selectedIp]);
+
+  const filtered = useMemo(() => visitors.filter((visitor) => (
+    !search || `${visitor.client_ip} ${visitor.via_tunnel} ${visitor.country || ""} ${visitor.interfaces_seen_on.join(" ")} ${visitor.network_type}`
+      .toLowerCase().includes(search.toLowerCase())
+  )), [visitors, search]);
+  const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const rows = filtered.slice(page * pageSize, (page + 1) * pageSize);
+  const time = (value) => value ? new Date(value * 1000).toLocaleString() : "—";
+
+  async function addAction(path, message) {
+    if (!selectedIp) return;
+    try {
+      await client.post(path, { ip: selectedIp, reason: `${message} from Access Monitor` });
+      setNotice(`${selectedIp} ${message.toLowerCase()}.`);
+      await refresh();
+      const { data } = await client.get(`/api/admin/access/visitors/${encodeURIComponent(selectedIp)}`);
+      setDetail(data);
+    } catch (error) {
+      setNotice(error.response?.data?.detail || `Could not ${message.toLowerCase()} this address.`);
+    }
+  }
+
+  async function loadDiagnostics() {
+    try {
+      const { data } = await client.get("/api/admin/access/diagnostics");
+      setDiagnostics(data);
+      setNotice("");
+    } catch (error) {
+      setNotice(describeRefreshError("reachability diagnostics", error));
+    }
+  }
+
+  function updateFilter(key, value) {
+    setPage(0);
+    setFilters((current) => ({ ...current, [key]: value }));
+  }
+
+  return <><div className="page-intro"><div><div className="eyebrow">NETWORK VISIBILITY</div><h1>Access Monitor</h1><p>HTTP requests, TCP connections, packet events, and firewall drops.</p></div><div className="access-live-state"><i className={connected ? "connected" : ""} />{connected ? "LIVE" : "RECONNECTING"}</div></div>
+    {notice && <div className="error-box">{notice}</div>}
+    {visitors.some((item) => item.behind_nat) && <div className="access-nat-warning"><b>Real device IP hidden by NAT.</b> Use Bridged/Host-Only or a routed network.</div>}
+    <section className="panel reachability-panel">
+      <div className="section-heading"><div><div className="eyebrow">CROSS-NETWORK CHECK</div><h2>Reachability Diagnostics</h2></div><button className="secondary-button" onClick={loadDiagnostics}>Test from another network</button></div>
+      <p className="muted">Share a listed interface URL with a device on a network you own or are authorized to test. Run the ping and curl commands from that device.</p>
+      {diagnostics?.listener_error && <div className="error-box">Listener inspection was denied by the operating system: {diagnostics.listener_error}</div>}
+      {diagnostics && <div className="table-wrap"><table className="access-diagnostics-table"><thead><tr><th>INTERFACE</th><th>TYPE</th><th>URL</th><th>TCP 8000</th><th>REMOTE TEST</th><th>TEST FROM THE OTHER DEVICE</th></tr></thead><tbody>
+        {diagnostics.interfaces.map((item) => <tr key={`${item.name}-${item.url}`}><td>{item.name}</td><td><span className={`access-network-badge network-${item.network_type}`}>{NETWORK_LABELS[item.network_type] || item.network_type}</span></td><td className="mono">{item.url}</td><td>{item.listening_on_8000 ? "Listening" : "Not confirmed"}</td><td>{item.remote_testable ? "Yes" : "No — local/link-local only"}</td><td className="access-command-cell"><code>{item.ping_command}</code><code>{item.curl_command}</code>{item.remote_testable && item.whoami_command.startsWith("curl") && <code>{item.whoami_command}</code>}</td></tr>)}
+      </tbody></table></div>}
+    </section>
+    <div className="dashboard-grid access-dashboard"><BarChart title="VISITORS BY NETWORK TYPE" rows={networkStats.visitors_by_network} labelKey="network_type" valueKey="visitors" /><BarChart title="HTTP REQUESTS BY INTERFACE" rows={networkStats.requests_by_interface} labelKey="interface_name" valueKey="requests" /></div>
+    <section className="panel access-monitor-panel"><div className="section-heading"><div><div className="eyebrow">UNIFIED VISITOR VIEW</div><h2>Sources observed by the host</h2></div><button className="secondary-button" onClick={() => downloadCsv(filtered)}>Export CSV</button></div>
+      <div className="access-filters">
+        <input aria-label="Search visitors" placeholder="Search IP or interface" value={search} onChange={(event) => { setSearch(event.target.value); setPage(0); }} />
+        <select aria-label="Tunnel filter" value={filters.via_tunnel} onChange={(event) => updateFilter("via_tunnel", event.target.value)}><option value="">All access paths</option><option value="direct">Direct</option><option value="cloudflare">Cloudflare</option><option value="ngrok">ngrok</option><option value="tailscale">Tailscale</option></select>
+        <select aria-label="Network type filter" value={filters.network_type} onChange={(event) => updateFilter("network_type", event.target.value)}><option value="">All network types</option><option value="lan">Same network</option><option value="other-subnet">Different network</option><option value="vm-nat">NAT</option><option value="vpn">VPN</option><option value="docker">Docker</option>{Object.entries(NETWORK_LABELS).filter(([key]) => !["lan", "other-subnet", "vm-nat", "vpn", "docker"].includes(key)).map(([key, label]) => <option value={key} key={key}>{label}</option>)}</select>
+        <select aria-label="Interface filter" value={filters.interface} onChange={(event) => updateFilter("interface", event.target.value)}><option value="">All interfaces</option>{interfaces.map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}</select>
+        <select aria-label="IP version filter" value={filters.ip_version} onChange={(event) => updateFilter("ip_version", event.target.value)}><option value="">IPv4 + IPv6</option><option value="4">IPv4</option><option value="6">IPv6</option></select>
+        <select aria-label="Status filter" value={filters.status} onChange={(event) => updateFilter("status", event.target.value)}><option value="">All statuses</option><option value="allowed">Allowed</option><option value="suspicious">Suspicious</option><option value="blocked">Blocked</option></select>
+        <select aria-label="Time range filter" value={filters.hours} onChange={(event) => updateFilter("hours", event.target.value)}><option value="1">Last hour</option><option value="24">Last 24 hours</option><option value="168">Last 7 days</option><option value="">All time</option></select>
+      </div>
+      <div className="table-wrap"><table className="access-visitors-table"><thead><tr><th>REAL CLIENT IP / LAYER</th><th>VIA</th><th>COUNTRY</th><th>NETWORK</th><th>INTERFACE</th><th>USER AGENT</th><th>DESTINATION</th><th>FIRST / LAST SEEN</th><th>REQUESTS</th><th>PACKETS</th><th>PORTS</th><th>FAILED LOGINS</th><th>STATUS / RISK</th></tr></thead><tbody>
+        {rows.map((visitor) => <tr key={visitor.client_ip} className={`access-click-row access-${visitor.status}`} onClick={() => setSelectedIp(visitor.client_ip)}>
+          <td><button className="access-ip-button mono" onClick={(event) => { event.stopPropagation(); setSelectedIp(visitor.client_ip); }}>{visitor.client_ip}</button><div className="access-layer-list">{visitor.layers_seen.map((layer) => <span className="access-layer-badge" key={layer}>{layer}</span>)}</div></td>
+          <td><span className={`access-network-badge via-${visitor.via_tunnel || "direct"}`}>{visitor.via_tunnel === "direct" && visitor.network_type === "lan" ? "Direct LAN" : VIA_LABELS[visitor.via_tunnel] || "Direct"}</span>{visitor.tunnel_hostname && <small className="access-subline">{visitor.tunnel_hostname}</small>}</td>
+          <td>{visitor.country || "—"}</td>
+          <td><span className={`access-network-badge network-${visitor.network_type}`}>{NETWORK_LABELS[visitor.network_type] || visitor.network_type}</span>{visitor.ip_version === 6 && <span className="access-network-badge">IPv6</span>}{visitor.behind_nat ? <small className="access-hidden-ip">Real device IP hidden by NAT. Use Bridged/Host-Only or a routed network.</small> : null}</td>
+          <td>{visitor.interfaces_seen_on.join(", ") || "—"}</td><td className="access-user-agent" title={visitor.user_agents.join("\n")}>{visitor.user_agents[0] || "—"}{visitor.user_agents.length > 1 ? ` (+${visitor.user_agents.length - 1} more)` : ""}</td><td className="mono">{visitor.last_dest_ip || "—"}{visitor.last_dest_port ? `:${visitor.last_dest_port}` : ""}</td>
+          <td>{time(visitor.first_seen)}<small className="access-subline">{time(visitor.last_seen)}</small></td>
+          <td>{visitor.total_requests}</td><td>{visitor.packets + visitor.tcp_connections}</td><td>{visitor.ports_touched.join(", ") || "—"}</td><td>{visitor.failed_logins}</td>
+          <td><span className={`severity ${visitor.status === "blocked" ? "high" : visitor.status === "suspicious" ? "high" : "low"}`}>{visitor.status}</span><small className="access-subline">Risk {visitor.risk_score}</small></td>
+        </tr>)}
+      </tbody></table>{!rows.length && <div className="empty">No visitor events match these filters. TCP/packet visibility may require elevated OS permissions.</div>}</div>
+      <div className="access-pagination"><span>Showing {rows.length} of {filtered.length} visitors</span><button className="secondary-button" disabled={page === 0} onClick={() => setPage((value) => Math.max(0, value - 1))}>Previous</button><span>Page {page + 1} of {pageCount}</span><button className="secondary-button" disabled={page + 1 >= pageCount} onClick={() => setPage((value) => Math.min(pageCount - 1, value + 1))}>Next</button></div>
+    </section>
+    <section className="panel access-monitor-panel">
+      <div className="section-heading"><div><div className="eyebrow">NON-HTTP ACTIVITY</div><h2>Connection attempts that never sent HTTP</h2></div></div>
+      <div className="table-wrap"><table className="access-visitors-table"><thead><tr><th>TIME</th><th>SOURCE IP</th><th>NETWORK</th><th>LAYER</th><th>DESTINATION</th><th>INTERFACE</th><th>DETAILS</th></tr></thead><tbody>
+        {activity.map((event) => <tr key={event.id}><td>{time(event.timestamp)}</td><td className="mono">{event.client_ip}</td><td><span className={`access-network-badge network-${event.network_type}`}>{NETWORK_LABELS[event.network_type] || event.network_type}</span></td><td>{event.layer}</td><td className="mono">{event.dest_ip}{event.dest_port ? `:${event.dest_port}` : ""}</td><td>{event.interface_name || "unknown"}</td><td className="access-activity-detail" title={event.details}>{event.details || "—"}</td></tr>)}
+      </tbody></table>{!activity.length && <div className="empty">No non-HTTP connection attempts have been observed.</div>}</div>
+    </section>
+    {selectedIp && createPortal(<div className="access-drawer-backdrop" onClick={() => setSelectedIp("")}><aside className="access-drawer" role="dialog" aria-modal="true" aria-label="Visitor timeline" onClick={(event) => event.stopPropagation()}><button className="access-close" onClick={() => setSelectedIp("")} aria-label="Close visitor timeline">×</button><div className="eyebrow">VISITOR TIMELINE</div><h2 className="mono">{selectedIp}</h2>
+      {detail ? <><p>Status: <b>{detail.status}</b> · Risk: <b>{detail.risk_score}</b> · Network: {NETWORK_LABELS[detail.network_type] || detail.network_type}</p><p>Via: {VIA_LABELS[detail.via_tunnel] || "Direct"} · Country: {detail.country || "not available"} · Peer: <span className="mono">{detail.last_peer_ip}</span></p>{detail.behind_nat && <p className="access-nat-warning">{detail.unknown_source_note}</p>}<p>Interface(s): {detail.interfaces_seen_on.join(", ") || "unknown"}</p><p>Reverse DNS: {detail.reverse_dns || "not resolved"} · Source MAC: {detail.source_mac || "not in ARP cache"}</p><div className="access-drawer-actions"><button className="quiet-button" onClick={() => addAction("/api/admin/prevention/blocked", "Block")}>Block IP</button><button className="secondary-button" onClick={() => addAction("/api/admin/access/whitelist", "Whitelist")}>Whitelist IP</button></div>
+        <h3>Matching alerts</h3>{detail.alerts.map((alert) => <p key={alert.id} className="access-drawer-alert">{alert.message}</p>)}{!detail.alerts.length && <p className="muted">No matching alerts.</p>}
+        <h3>Full event timeline</h3><div className="access-timeline">{detail.timeline.map((event) => <div key={event.id}><small>{time(event.timestamp)} · {event.layer}</small><b>{event.method || event.details || event.layer} {event.path}</b><span>{event.peer_ip} → {event.dest_ip}{event.dest_port ? `:${event.dest_port}` : ""} · {event.interface_name || "interface unknown"} · {event.status_code || "—"}</span>{event.user_agent && <span className="access-user-agent-detail">User-Agent: {event.user_agent}</span>}</div>)}</div>
+      </> : <p>Loading visitor history…</p>}</aside></div>, document.body)}
+  </>;
+}

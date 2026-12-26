@@ -1,0 +1,17 @@
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    env_file:
+      - .env
+    # Linux host networking preserves remote peer addresses and supports host capture.
+    # Docker Desktop host networking differs by platform; see README network notes.
+    network_mode: host
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+    volumes:
+      - ./data:/app/data
+      - ./ml/models:/app/ml/models
+    restart: unless-stopped

@@ -1,0 +1,126 @@
+"""Resolve client identity only when the immediate socket peer is trusted."""
+from dataclasses import dataclass
+import ipaddress
+import os
+from urllib.parse import urlsplit
+
+from backend.app.core.network import normalize_ip
+
+
+@dataclass(frozen=True)
+class ClientIdentity:
+    peer_ip: str
+    client_ip: str
+    via_tunnel: str
+    tunnel_hostname: str
+    trusted_header: bool
+
+
+def _trusted_peer(peer_ip: str, trusted_proxies: set[str]) -> bool:
+    try:
+        peer = ipaddress.ip_address(normalize_ip(peer_ip))
+    except ValueError:
+        return False
+    for candidate in trusted_proxies:
+        try:
+            if peer in ipaddress.ip_network(candidate, strict=False):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _header_ip(value: str) -> str | None:
+    candidate = value.strip()
+    if not candidate:
+        return None
+    if candidate.startswith("[") and "]" in candidate:
+        candidate = candidate[1:candidate.index("]")]
+    elif candidate.count(":") == 1 and "." in candidate:
+        candidate = candidate.rsplit(":", 1)[0]
+    normalized = normalize_ip(candidate)
+    try:
+        return str(ipaddress.ip_address(normalized))
+    except ValueError:
+        return None
+
+
+def _mode_headers(mode: str) -> tuple[str, ...]:
+    if mode in {"direct", "tailscale"}:
+        return ()
+    configured = os.getenv("CLIENT_IP_HEADER", "").strip()
+    if configured:
+        return tuple(
+            header.strip().lower()
+            for header in configured.split(",")
+            if header.strip()
+        )
+    if mode == "cloudflare":
+        return ("cf-connecting-ip", "x-forwarded-for")
+    if mode == "ngrok":
+        return ("x-forwarded-for",)
+    return ()
+
+
+def resolve_client_identity(
+    peer_ip: str,
+    headers: dict[str, str] | str,
+    trusted_proxies: set[str],
+    tunnel_mode: str | None = None,
+) -> ClientIdentity:
+    peer = normalize_ip(peer_ip)
+    mode = (tunnel_mode or os.getenv("TUNNEL_MODE", "direct")).lower()
+    normalized_headers = (
+        {"x-forwarded-for": headers}
+        if isinstance(headers, str)
+        else {key.lower(): value for key, value in headers.items()}
+    )
+    if not _trusted_peer(peer, trusted_proxies):
+        via = "tailscale" if mode == "tailscale" and _is_tailscale(peer) else "direct"
+        return ClientIdentity(peer, peer, via, "", False)
+
+    client_ip = None
+    used_header = ""
+    for header in _mode_headers(mode):
+        value = normalized_headers.get(header, "")
+        candidates = value.split(",") if header == "x-forwarded-for" else [value]
+        for candidate in candidates:
+            parsed_candidate = _header_ip(candidate)
+            if parsed_candidate and (
+                header != "x-forwarded-for"
+                or not _trusted_peer(parsed_candidate, trusted_proxies)
+            ):
+                client_ip = parsed_candidate
+                used_header = header
+                break
+        if client_ip:
+            break
+    if not client_ip:
+        return ClientIdentity(
+            peer,
+            peer,
+            "tailscale" if mode == "tailscale" and _is_tailscale(peer) else "direct",
+            "",
+            False,
+        )
+
+    if mode == "cloudflare" and used_header in {
+        "cf-connecting-ip", "x-forwarded-for",
+    }:
+        via_tunnel = "cloudflare"
+    elif mode == "ngrok" and used_header == "x-forwarded-for":
+        via_tunnel = "ngrok"
+    else:
+        via_tunnel = "direct"
+    host = normalized_headers.get("host", "")
+    hostname = urlsplit(f"//{host}").hostname or ""
+    return ClientIdentity(peer, client_ip, via_tunnel, hostname, True)
+
+
+def _is_tailscale(address: str) -> bool:
+    try:
+        return ipaddress.ip_address(address) in ipaddress.ip_network("100.64.0.0/10")
+    except ValueError:
+        return False
+
+

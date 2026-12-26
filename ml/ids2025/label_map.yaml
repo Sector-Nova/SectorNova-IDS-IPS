@@ -1,0 +1,31 @@
+# IDS2025 (CIC-IDS2018-style) label contract.
+# Every original label must appear in original_to_class. Unmapped labels fail loudly.
+version: 1
+dataset: IDS2025
+normal_label: Normal
+classes: [Normal, DoS, DDoS, BruteForce, WebAttack, Botnet, Infiltration]
+attack_classes: [DoS, DDoS, BruteForce, WebAttack, Botnet, Infiltration]
+binary_mode:
+  Normal: Normal
+  attack: Attack
+# PortScan is not present in this IDS2025 subset; if a future file contains a
+# PortScan label, add it explicitly here instead of silently mapping it.
+absent_classes: [PortScan]
+original_to_class:
+  Benign: Normal
+  Bot: Botnet
+  FTP-BruteForce: BruteForce
+  SSH-Bruteforce: BruteForce
+  DDoS attacks-LOIC-HTTP: DDoS
+  DDOS attack-HOIC: DDoS
+  DDOS attack-LOIC-UDP: DDoS
+  DoS attacks-GoldenEye: DoS
+  DoS attacks-Slowloris: DoS
+  DoS attacks-SlowHTTPTest: DoS
+  DoS attacks-Hulk: DoS
+  Brute Force -Web: WebAttack
+  Brute Force -XSS: WebAttack
+  SQL Injection: WebAttack
+  Infilteration: Infiltration
+unmapped_policy: fail
+low_support_review_threshold: 1000

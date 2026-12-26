@@ -1,0 +1,18 @@
+.access-drawer-backdrop {
+  z-index: var(--z-drawer);
+}
+
+.access-visitors-table {
+  min-width: 1420px;
+}
+
+.access-user-agent {
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.access-user-agent-detail {
+  overflow-wrap: anywhere;
+}

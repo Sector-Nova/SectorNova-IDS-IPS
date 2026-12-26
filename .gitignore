@@ -1,0 +1,20 @@
+.env
+.venv/
+__pycache__/
+*.py[cod]
+data/*.db
+data/processed/*
+!data/processed/.gitkeep
+# User-provided raw datasets (~9.6 GB) are never committed; download from the
+# official source and verify terms/checksums yourself.
+data/raw/*
+!data/raw/.gitkeep
+logs/*
+!logs/.gitkeep
+docs/screenshots/*
+!docs/screenshots/.gitkeep
+ml/models/*
+!ml/models/.gitkeep
+frontend/node_modules/
+frontend/dist/
+frontend/test-results/

@@ -1,0 +1,853 @@
+import tempfile
+import sqlite3
+import socket
+from types import SimpleNamespace
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+from backend.app.api.alerts import load_alerts
+from backend.app.core.config import settings
+from backend.app.core.network import normalize_ip
+from backend.app.core.security import (
+    create_access_token,
+    decode_access_token,
+    hash_password,
+    verify_password,
+    validate_password_strength,
+)
+from backend.app.db.database import (
+    connection,
+    create_admin_if_missing,
+    initialize_database,
+    set_blocked_ip,
+)
+from backend.app.main import app
+from backend.app.services.access_analyzer import analyze_visitor_event
+from backend.app.services.connection_monitor import _event_for_connection
+from backend.app.services.network_inventory import (
+    classify_address,
+    should_ignore_visitor_ip,
+    startup_interface_urls,
+)
+from backend.app.services.tunnel_manager import (
+    parse_cloudflare_url,
+    parse_ngrok_url,
+)
+from backend.app.utils.client_ip import resolve_client_identity
+from backend.app.utils.totp import verify_totp
+from backend.app.services.packet_monitor import process_packet
+from backend.app.api.ws import should_stream_access_event
+
+
+class ClientAddressOverride:
+    def __init__(self, application, client_ip, dest_ip="192.168.1.1"):
+        self.application = application
+        self.client_ip = client_ip
+        self.dest_ip = dest_ip
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            scope = dict(scope)
+            scope["client"] = (self.client_ip, 54321)
+            scope["server"] = (self.dest_ip, 8000)
+        await self.application(scope, receive, send)
+
+
+class StarterTests(unittest.TestCase):
+    def test_demo_alerts_have_expected_shape(self):
+        alerts = load_alerts()
+        self.assertTrue(alerts)
+        self.assertEqual(alerts[0]["id"], 1)
+        self.assertIn(alerts[0]["severity"], {"low", "high"})
+
+    def test_password_hash_and_separate_token_audiences(self):
+        hashed = hash_password("a-long-test-password")
+        self.assertTrue(hashed.startswith("$2"))
+        self.assertTrue(verify_password("a-long-test-password", hashed))
+        self.assertFalse(verify_password("a-different-password", hashed))
+        admin_token = create_access_token("test-admin", audience="admin")
+        site_token = create_access_token("test-learner", audience="site")
+        self.assertEqual(decode_access_token(admin_token), "test-admin")
+        self.assertIsNone(decode_access_token(site_token))
+        self.assertEqual(decode_access_token(site_token, audience="site"), "test-learner")
+
+    def test_forwarded_ip_is_used_only_for_trusted_proxy_peers(self):
+        identity = resolve_client_identity(
+            "127.0.0.1",
+            {"CF-Connecting-IP": "203.0.113.9", "Host": "sample.trycloudflare.com"},
+            {"127.0.0.1/32", "::1/128"},
+            "cloudflare",
+        )
+        self.assertEqual(identity.client_ip, "203.0.113.9")
+        self.assertEqual(identity.via_tunnel, "cloudflare")
+        self.assertEqual(identity.tunnel_hostname, "sample.trycloudflare.com")
+
+        spoofed = resolve_client_identity(
+            "192.168.1.50",
+            {"CF-Connecting-IP": "203.0.113.9", "X-Forwarded-For": "203.0.113.10"},
+            {"127.0.0.1/32", "::1/128"},
+            "cloudflare",
+        )
+        self.assertEqual(spoofed.client_ip, "192.168.1.50")
+        self.assertFalse(spoofed.trusted_header)
+        ngrok = resolve_client_identity(
+            "127.0.0.1",
+            {"X-Forwarded-For": "203.0.113.11, 198.51.100.8"},
+            {"127.0.0.1/32"},
+            "ngrok",
+        )
+        self.assertEqual(ngrok.client_ip, "203.0.113.11")
+        self.assertEqual(ngrok.via_tunnel, "ngrok")
+        ngrok_chain = resolve_client_identity(
+            "127.0.0.1",
+            {"X-Forwarded-For": "127.0.0.1, 203.0.113.13"},
+            {"127.0.0.1/32"},
+            "ngrok",
+        )
+        self.assertEqual(ngrok_chain.client_ip, "203.0.113.13")
+        direct = resolve_client_identity(
+            "192.168.1.50",
+            {"X-Forwarded-For": "203.0.113.12"},
+            {"192.168.1.0/24"},
+            "direct",
+        )
+        self.assertEqual(direct.client_ip, "192.168.1.50")
+        tailscale = resolve_client_identity(
+            "100.64.1.2", {}, set(), "tailscale"
+        )
+        self.assertEqual(tailscale.client_ip, "100.64.1.2")
+        self.assertEqual(tailscale.via_tunnel, "tailscale")
+
+    def test_tunnel_url_parsing_and_totp(self):
+        self.assertEqual(
+            parse_cloudflare_url(
+                "INF Registered tunnel connection\nhttps://sector-quiet.trycloudflare.com"
+            ),
+            "https://sector-quiet.trycloudflare.com",
+        )
+        self.assertIsNone(parse_cloudflare_url("cloudflared started without a URL"))
+        self.assertEqual(
+            parse_ngrok_url({
+                "tunnels": [
+                    {"public_url": "http://localhost:8000"},
+                    {"public_url": "https://sector.ngrok-free.app"},
+                ],
+            }),
+            "https://sector.ngrok-free.app",
+        )
+        self.assertIsNone(parse_ngrok_url({"tunnels": []}))
+        self.assertTrue(verify_totp("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", "287082", 59))
+        self.assertFalse(verify_totp("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", "000000", 59))
+        self.assertEqual(
+            validate_password_strength("A-secure-test-password-2026!"),
+            "A-secure-test-password-2026!",
+        )
+
+    def test_access_monitor_poll_requests_do_not_loop_back_over_websocket(self):
+        self.assertFalse(should_stream_access_event({
+            "layer": "HTTP",
+            "path": "/api/admin/access/visitors",
+        }))
+        self.assertFalse(should_stream_access_event({
+            "layer": "HTTP",
+            "path": "/api/admin/access/visitors/192.0.2.1",
+        }))
+        self.assertTrue(should_stream_access_event({
+            "layer": "HTTP",
+            "path": "/api/site/courses",
+        }))
+        self.assertTrue(should_stream_access_event({
+            "layer": "PACKET",
+            "path": "",
+        }))
+
+    def test_ip_normalization_and_network_classification(self):
+        self.assertEqual(normalize_ip("::ffff:192.168.1.5"), "192.168.1.5")
+        self.assertEqual(classify_address("127.0.0.1")[0], "loopback")
+        self.assertEqual(classify_address("169.254.1.4")[0], "link-local")
+        self.assertEqual(classify_address("::1")[0], "loopback")
+        same_subnet = [{
+            "name": "eth0",
+            "network_type": "ethernet",
+            "ipv4": ["192.168.1.1"],
+            "ipv6": [],
+            "addresses": [{
+                "family": "IPv4", "ip": "192.168.1.1",
+                "netmask": "255.255.255.0", "broadcast": "192.168.1.255",
+            }],
+        }]
+        with patch(
+            "backend.app.services.network_inventory.get_interfaces",
+            return_value=same_subnet,
+        ):
+            self.assertEqual(classify_address("192.168.1.45")[0], "lan")
+            self.assertEqual(classify_address("10.8.0.5")[0], "other-subnet")
+        fake_host_only = [{
+            "name": "vboxnet0",
+            "network_type": "vm-host-only",
+            "ipv4": ["192.168.56.1"],
+            "ipv6": [],
+            "addresses": [{
+                "family": "IPv4", "ip": "192.168.56.1",
+                "netmask": "255.255.255.0",
+            }],
+        }]
+        with patch(
+            "backend.app.services.network_inventory.get_interfaces",
+            return_value=fake_host_only,
+        ):
+            self.assertEqual(
+                classify_address("192.168.56.20", "vboxnet0")[0],
+                "vm-host-only",
+            )
+        with patch(
+            "backend.app.services.network_inventory.get_interfaces",
+            return_value=[{
+                "name": "VMware Network Adapter",
+                "is_up": True,
+                "network_type": "vm-host-only",
+                "ipv4": [],
+                "ipv6": ["fe80::1"],
+            }],
+        ):
+            urls = startup_interface_urls(8000)
+        self.assertIn("%25VMware%20Network%20Adapter", urls[0][2])
+
+    def test_tcp_connection_without_http_records_layer_two_event(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(settings, "database_path", Path(directory) / "test.db"):
+                initialize_database()
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+                    listener.bind(("127.0.0.1", 0))
+                    listener.listen(1)
+                    port = listener.getsockname()[1]
+                    with socket.create_connection(("127.0.0.1", port), timeout=1):
+                        remote = SimpleNamespace(ip="10.8.0.5", port=51432)
+                        local = SimpleNamespace(ip="192.168.56.1", port=port)
+                        row = SimpleNamespace(
+                            laddr=local, raddr=remote, status="ESTABLISHED"
+                        )
+                        with patch(
+                            "backend.app.services.connection_monitor.describe_connection",
+                            return_value={
+                                "interface_name": "vboxnet0",
+                                "network_type": "other-subnet",
+                                "ip_version": 4,
+                            },
+                        ), patch(
+                            "backend.app.services.network_inventory.get_interfaces",
+                            return_value=[{
+                                "name": "vboxnet0",
+                                "network_type": "vm-host-only",
+                                "ipv4": ["192.168.56.1"],
+                                "ipv6": [],
+                                "addresses": [{
+                                    "family": "IPv4", "ip": "192.168.56.1",
+                                    "netmask": "255.255.255.0",
+                                }],
+                            }],
+                        ):
+                            event = _event_for_connection(row, port, 1700000000.0)
+                            self.assertEqual(event["client_ip"], "10.8.0.5")
+                            self.assertEqual(event["layer"], "TCP")
+                            self.assertTrue(analyze_visitor_event(event))
+                with connection() as conn:
+                    stored = conn.execute(
+                        "SELECT layer, client_ip FROM visitor_events WHERE layer = 'TCP'"
+                    ).fetchone()
+                self.assertEqual((stored["layer"], stored["client_ip"]), ("TCP", "10.8.0.5"))
+
+    def test_http_visitors_from_same_and_different_networks_are_listed(self):
+        interfaces = [{
+            "name": "eth0",
+            "network_type": "ethernet",
+            "ipv4": ["192.168.1.1"],
+            "ipv6": [],
+            "is_up": True,
+            "addresses": [{
+                "family": "IPv4", "ip": "192.168.1.1",
+                "netmask": "255.255.255.0", "broadcast": "192.168.1.255",
+            }],
+        }]
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(settings, "database_path", Path(directory) / "test.db"), \
+                    patch.object(settings, "tunnel_mode", "direct"), \
+                    patch.object(settings, "trusted_proxies", set()), \
+                    patch("backend.app.main.get_interfaces", return_value=interfaces), \
+                    patch("backend.app.services.network_inventory.get_interfaces", return_value=interfaces), \
+                    patch("backend.app.main.start_inventory_monitor"), \
+                    patch("backend.app.main.start_connection_monitor"), \
+                    patch("backend.app.main.start_packet_monitor"), \
+                    patch("backend.app.main.start_firewall_drop_monitor"):
+                initialize_database()
+                create_admin_if_missing(
+                    "network-admin",
+                    hash_password("a-secure-network-admin-password"),
+                )
+                with connection() as conn:
+                    conn.execute(
+                        "UPDATE users SET must_change_password = 0 WHERE username = ?",
+                        ("network-admin",),
+                    )
+                token = create_access_token("network-admin", audience="admin")
+                for peer_ip, expected_type, expected_nat in (
+                    ("192.168.1.50", "lan", 0),
+                    ("10.8.0.5", "other-subnet", 0),
+                    ("172.16.5.9", "other-subnet", 0),
+                    ("203.0.113.10", "other-subnet", 0),
+                    ("10.0.2.2", "vm-nat", 1),
+                ):
+                    with TestClient(
+                        ClientAddressOverride(app, peer_ip),
+                        raise_server_exceptions=False,
+                    ) as client:
+                        response = client.get(
+                            "/api/site/courses",
+                            headers={"X-Forwarded-For": "198.51.100.40"},
+                        )
+                        self.assertEqual(response.status_code, 200)
+                        with connection() as conn:
+                            visitor = conn.execute(
+                                "SELECT peer_ip, client_ip, dest_ip, interface_name, "
+                                "network_type, ip_version, behind_nat "
+                                "FROM visitor_events WHERE client_ip = ? AND layer = 'HTTP' "
+                                "ORDER BY id DESC LIMIT 1",
+                                (peer_ip,),
+                            ).fetchone()
+                        self.assertIsNotNone(visitor)
+                        self.assertEqual(visitor["peer_ip"], peer_ip)
+                        self.assertEqual(visitor["client_ip"], peer_ip)
+                        self.assertEqual(visitor["dest_ip"], "192.168.1.1")
+                        self.assertEqual(visitor["interface_name"], "eth0")
+                        self.assertEqual(visitor["network_type"], expected_type)
+                        self.assertEqual(visitor["ip_version"], 4)
+                        self.assertEqual(visitor["behind_nat"], expected_nat)
+                        with patch.object(settings, "debug_whoami", True):
+                            identity = client.get("/api/whoami-debug")
+                        self.assertEqual(identity.status_code, 200)
+                        self.assertEqual(identity.json()["peer_ip"], peer_ip)
+                        self.assertEqual(identity.json()["client_ip"], peer_ip)
+                    with TestClient(
+                        ClientAddressOverride(app, "127.0.0.1"),
+                        raise_server_exceptions=False,
+                    ) as admin_client:
+                        response = admin_client.get(
+                            "/api/admin/access/visitors",
+                            headers={"Authorization": f"Bearer {token}"},
+                        )
+                        self.assertEqual(response.status_code, 200)
+                        listed = {row["client_ip"]: row for row in response.json()}
+                        self.assertIn(peer_ip, listed)
+                        self.assertEqual(listed[peer_ip]["network_type"], expected_type)
+                        self.assertEqual(bool(listed[peer_ip]["behind_nat"]), bool(expected_nat))
+                        self.assertEqual(listed[peer_ip]["ip_version"], 4)
+                        identity = admin_client.get(
+                            "/api/admin/access/debug/whoami",
+                            headers={"Authorization": f"Bearer {token}"},
+                        )
+                        self.assertEqual(identity.status_code, 200)
+                        self.assertEqual(identity.json()["peer_ip"], "127.0.0.1")
+                        diagnostics = admin_client.get(
+                            "/api/admin/access/diagnostics",
+                            headers={"Authorization": f"Bearer {token}"},
+                        )
+                        self.assertEqual(diagnostics.status_code, 200)
+                        self.assertTrue(any(
+                            item["name"] == "eth0" and item["remote_testable"]
+                            for item in diagnostics.json()["interfaces"]
+                        ))
+                        if peer_ip == "10.8.0.5":
+                            self.assertTrue(analyze_visitor_event({
+                                "timestamp": 1700000100.0,
+                                "peer_ip": peer_ip,
+                                "client_ip": peer_ip,
+                                "dest_ip": "192.168.1.1",
+                                "dest_port": 8000,
+                                "interface_name": "eth0",
+                                "network_type": expected_type,
+                                "ip_version": 4,
+                                "layer": "TCP",
+                                "details": "remote_port=51432;state=ESTABLISHED",
+                            }))
+                            activity = admin_client.get(
+                                "/api/admin/access/network-activity?limit=100",
+                                headers={"Authorization": f"Bearer {token}"},
+                            )
+                            self.assertEqual(activity.status_code, 200)
+                            self.assertTrue(any(
+                                row["client_ip"] == peer_ip and row["layer"] == "TCP"
+                                for row in activity.json()
+                            ))
+
+    def test_cloudflare_tunnel_records_real_ip_and_hides_public_admin(self):
+        interfaces = [{
+            "name": "eth0",
+            "network_type": "ethernet",
+            "ipv4": ["192.168.1.1"],
+            "ipv6": [],
+            "is_up": True,
+            "addresses": [{
+                "family": "IPv4", "ip": "192.168.1.1",
+                "netmask": "255.255.255.0", "broadcast": "192.168.1.255",
+            }],
+        }]
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(settings, "database_path", Path(directory) / "test.db"), \
+                    patch.object(settings, "tunnel_mode", "cloudflare"), \
+                    patch.object(settings, "trusted_proxies", {"127.0.0.1/32", "::1/128"}), \
+                    patch.object(settings, "debug_whoami", True), \
+                    patch("backend.app.main.get_interfaces", return_value=interfaces), \
+                    patch("backend.app.services.network_inventory.get_interfaces", return_value=interfaces), \
+                    patch("backend.app.main.start_inventory_monitor"), \
+                    patch("backend.app.main.start_connection_monitor"), \
+                    patch("backend.app.main.start_packet_monitor"), \
+                    patch("backend.app.main.start_firewall_drop_monitor"):
+                initialize_database()
+                create_admin_if_missing("tunnel-admin", hash_password("a-secure-test-password"))
+                with connection() as conn:
+                    conn.execute(
+                        "UPDATE users SET must_change_password = 0 WHERE username = ?",
+                        ("tunnel-admin",),
+                    )
+                token = create_access_token("tunnel-admin", audience="admin")
+                with TestClient(
+                    ClientAddressOverride(app, "127.0.0.1"),
+                    raise_server_exceptions=False,
+                    base_url="http://sector.trycloudflare.com",
+                ) as public_client:
+                    response = public_client.get(
+                        "/api/site/courses",
+                        headers={"CF-Connecting-IP": "203.0.113.9"},
+                    )
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(public_client.get("/api/health").status_code, 200)
+                    identity = public_client.get(
+                        "/api/whoami-debug",
+                        headers={"CF-Connecting-IP": "203.0.113.9"},
+                    ).json()
+                    self.assertEqual(identity["peer_ip"], "127.0.0.1")
+                    self.assertEqual(identity["client_ip"], "203.0.113.9")
+                    self.assertEqual(identity["via_tunnel"], "cloudflare")
+                    self.assertEqual(
+                        public_client.get(
+                            "/admin",
+                            headers={"CF-Connecting-IP": "203.0.113.9"},
+                        ).status_code,
+                        404,
+                    )
+                    self.assertEqual(
+                        public_client.get(
+                            "/api/admin/access/visitors",
+                            headers={
+                                "CF-Connecting-IP": "203.0.113.9",
+                                "Authorization": f"Bearer {token}",
+                            },
+                        ).status_code,
+                        404,
+                    )
+                    with connection() as conn:
+                        visitor = conn.execute(
+                            "SELECT peer_ip, client_ip, network_type, via_tunnel, "
+                            "tunnel_hostname, country, source FROM visitor_events "
+                            "WHERE client_ip = '203.0.113.9' ORDER BY id DESC LIMIT 1"
+                        ).fetchone()
+                    self.assertIsNotNone(visitor)
+                    self.assertEqual(visitor["peer_ip"], "127.0.0.1")
+                    self.assertEqual(visitor["client_ip"], "203.0.113.9")
+                    self.assertEqual(visitor["network_type"], "tunnel-public")
+                    self.assertEqual(visitor["via_tunnel"], "cloudflare")
+                    self.assertEqual(visitor["tunnel_hostname"], "sector.trycloudflare.com")
+                    self.assertEqual(visitor["source"], "visitor")
+                    with connection() as conn:
+                        internal_check = conn.execute(
+                            "SELECT client_ip, source FROM visitor_events "
+                            "WHERE client_ip = '127.0.0.1' ORDER BY id DESC LIMIT 1"
+                        ).fetchone()
+                    self.assertEqual(internal_check["source"], "tunnel-internal")
+
+                with TestClient(
+                    ClientAddressOverride(app, "127.0.0.1"),
+                    raise_server_exceptions=False,
+                ) as admin_client:
+                    listing = admin_client.get(
+                        "/api/admin/access/visitors",
+                        headers={"Authorization": f"Bearer {token}"},
+                    )
+                    self.assertEqual(listing.status_code, 200)
+                    listed = {row["client_ip"]: row for row in listing.json()}
+                    self.assertEqual(listed["203.0.113.9"]["via_tunnel"], "cloudflare")
+                    self.assertNotIn("127.0.0.1", listed)
+                    self.assertEqual(
+                        admin_client.get("/admin", follow_redirects=False).status_code,
+                        303,
+                    )
+                    self.assertEqual(admin_client.get("/admin/login").status_code, 200)
+
+    def test_tailscale_peer_is_recorded_as_vpn(self):
+        tailscale_interfaces = [{
+            "name": "tailscale0",
+            "network_type": "vpn",
+            "ipv4": ["100.100.0.1"],
+            "ipv6": [],
+            "is_up": True,
+            "addresses": [{
+                "family": "IPv4", "ip": "100.100.0.1",
+                "netmask": "255.255.255.255",
+            }],
+        }]
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(settings, "database_path", Path(directory) / "test.db"), \
+                    patch.object(settings, "tunnel_mode", "tailscale"), \
+                    patch.object(settings, "trusted_proxies", set()), \
+                    patch("backend.app.main.get_interfaces", return_value=tailscale_interfaces), \
+                    patch("backend.app.services.network_inventory.get_interfaces", return_value=tailscale_interfaces), \
+                    patch("backend.app.main.start_inventory_monitor"), \
+                    patch("backend.app.main.start_connection_monitor"), \
+                    patch("backend.app.main.start_packet_monitor"), \
+                    patch("backend.app.main.start_firewall_drop_monitor"):
+                initialize_database()
+                with TestClient(
+                    ClientAddressOverride(app, "100.64.1.2", "100.100.0.1"),
+                    raise_server_exceptions=False,
+                ) as client:
+                    response = client.get("/api/site/courses")
+                    self.assertEqual(response.status_code, 200)
+                with connection() as conn:
+                    row = conn.execute(
+                        "SELECT client_ip, network_type, via_tunnel "
+                        "FROM visitor_events WHERE client_ip = '100.64.1.2' "
+                        "ORDER BY id DESC LIMIT 1"
+                    ).fetchone()
+                self.assertEqual(row["client_ip"], "100.64.1.2")
+                self.assertEqual(row["network_type"], "vpn")
+                self.assertEqual(row["via_tunnel"], "tailscale")
+
+    def test_excluded_host_and_non_routable_addresses_are_not_visitors(self):
+        interfaces = [{
+            "name": "eth0",
+            "network_type": "ethernet",
+            "ipv4": ["192.168.1.1"],
+            "ipv6": [],
+            "addresses": [{
+                "family": "IPv4", "ip": "192.168.1.1",
+                "netmask": "255.255.255.0", "broadcast": "192.168.1.255",
+            }],
+        }]
+        excluded = (
+            "192.168.1.1",
+            "192.168.1.255",
+            "127.0.0.1",
+            "169.254.2.3",
+            "224.0.0.1",
+            "0.0.0.0",
+        )
+        with patch(
+            "backend.app.services.network_inventory.get_interfaces",
+            return_value=interfaces,
+        ):
+            for address in excluded:
+                self.assertTrue(should_ignore_visitor_ip(address), address)
+            self.assertFalse(should_ignore_visitor_ip("203.0.113.10"))
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(settings, "database_path", Path(directory) / "test.db"), \
+                    patch("backend.app.services.network_inventory.get_interfaces", return_value=interfaces):
+                initialize_database()
+                for index, address in enumerate(excluded):
+                    self.assertFalse(analyze_visitor_event({
+                        "timestamp": 1700000000.0 + index,
+                        "peer_ip": address,
+                        "client_ip": address,
+                        "dest_ip": "192.168.1.1",
+                        "layer": "TCP",
+                    }))
+                with connection() as conn:
+                    count = conn.execute("SELECT COUNT(*) FROM visitor_events").fetchone()[0]
+                self.assertEqual(count, 0)
+
+    def test_syn_packet_to_closed_port_records_layer_three_event(self):
+        class Packet:
+            def __init__(self):
+                self.values = {
+                    IP: SimpleNamespace(src="192.168.56.30", dst="192.168.56.1"),
+                    TCP: SimpleNamespace(flags=2, dport=65000),
+                }
+
+            def __contains__(self, layer):
+                return layer in self.values
+
+            def __getitem__(self, layer):
+                return self.values[layer]
+
+            def layers(self):
+                return list(self.values)
+
+        class IP:
+            pass
+
+        class IPv6:
+            pass
+
+        class TCP:
+            pass
+
+        class UDP:
+            pass
+
+        class ICMP:
+            pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(settings, "database_path", Path(directory) / "test.db"):
+                initialize_database()
+                with patch(
+                    "backend.app.services.packet_monitor._host_addresses",
+                    return_value={"192.168.56.1"},
+                ), patch(
+                    "backend.app.services.packet_monitor.describe_connection",
+                    return_value={
+                        "interface_name": "vboxnet0",
+                        "network_type": "vm-host-only",
+                        "ip_version": 4,
+                    },
+                ), patch(
+                    "backend.app.services.packet_monitor.is_ip_blocked",
+                    return_value=False,
+                ):
+                    event = process_packet(Packet(), (IP, IPv6, TCP, UDP, ICMP), 1700000000.0)
+                self.assertEqual(event["layer"], "PACKET")
+                self.assertEqual(event["dest_port"], 65000)
+                with connection() as conn:
+                    stored = conn.execute(
+                        "SELECT layer, dest_port FROM visitor_events WHERE layer = 'PACKET'"
+                    ).fetchone()
+                self.assertEqual((stored["layer"], stored["dest_port"]), ("PACKET", 65000))
+
+    def test_existing_database_migrates_login_lockouts_and_learner_roles(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "legacy.db"
+            with sqlite3.connect(database) as conn:
+                conn.executescript(
+                    """
+                    CREATE TABLE users (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        username TEXT NOT NULL UNIQUE,
+                        password_hash TEXT NOT NULL,
+                        role TEXT NOT NULL CHECK(role IN ('admin', 'analyst')),
+                        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    );
+                    CREATE TABLE login_attempts (
+                        username TEXT NOT NULL,
+                        client_ip TEXT NOT NULL,
+                        failed_count INTEGER NOT NULL DEFAULT 0,
+                        locked_until REAL NOT NULL DEFAULT 0,
+                        PRIMARY KEY (username, client_ip)
+                    );
+                    INSERT INTO login_attempts
+                    (username, client_ip, failed_count, locked_until)
+                    VALUES ('old-user', '192.0.2.10', 3, 0);
+                    """
+                )
+            with patch.object(settings, "database_path", database):
+                initialize_database()
+                with connection() as conn:
+                    old_lockout = conn.execute(
+                        "SELECT failed_count FROM login_lockouts "
+                        "WHERE username = 'old-user'"
+                    ).fetchone()
+                    event_columns = {
+                        row["name"] for row in conn.execute("PRAGMA table_info(login_attempts)")
+                    }
+                self.assertEqual(old_lockout["failed_count"], 3)
+                self.assertTrue({"user_agent", "success", "portal", "timestamp"} <= event_columns)
+
+    def test_admin_login_and_role_boundaries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(settings, "database_path", Path(directory) / "test.db"):
+                create_admin_if_missing("test-admin", hash_password("a-secure-test-password"))
+                with TestClient(ClientAddressOverride(app, "127.0.0.1")) as client:
+                    self.assertEqual(client.get("/").status_code, 200)
+                    self.assertEqual(
+                        client.get("/admin", follow_redirects=False).headers["location"],
+                        "/admin/login",
+                    )
+                    self.assertEqual(client.get("/api/admin/alerts").status_code, 401)
+                    self.assertEqual(client.get("/api/admin/system/info").status_code, 401)
+                    self.assertEqual(client.get("/api/admin/access/visitors").status_code, 401)
+                    with TestClient(
+                        ClientAddressOverride(app, "203.0.113.25")
+                    ) as visitor_client:
+                        missing = visitor_client.get("/api/non-existent-path")
+                    self.assertEqual(missing.status_code, 404)
+                    with connection() as conn:
+                        not_found = conn.execute(
+                            "SELECT status_code, peer_ip, client_ip, dest_port, "
+                            "network_type, ip_version FROM access_logs "
+                            "WHERE path = '/api/non-existent-path' ORDER BY id DESC LIMIT 1"
+                        ).fetchone()
+                    self.assertEqual(not_found["status_code"], 404)
+                    self.assertTrue(not_found["peer_ip"])
+                    self.assertTrue(not_found["dest_port"])
+                    self.assertEqual(not_found["ip_version"], 4)
+
+                    registration = client.post(
+                        "/api/site/auth/register",
+                        json={"username": "learner1", "password": "A-secure-learner-password-2026!"},
+                    )
+                    self.assertEqual(registration.status_code, 201)
+                    learner_login = client.post(
+                        "/api/site/auth/login",
+                        json={"username": "learner1", "password": "A-secure-learner-password-2026!"},
+                    )
+                    self.assertEqual(learner_login.status_code, 200)
+                    learner_token = learner_login.json()["access_token"]
+                    self.assertEqual(
+                        client.get("/admin", follow_redirects=False).headers["location"],
+                        "/",
+                    )
+                    self.assertEqual(
+                        client.get(
+                            "/api/admin/alerts",
+                            headers={"Authorization": f"Bearer {learner_token}"},
+                        ).status_code,
+                        403,
+                    )
+                    self.assertEqual(
+                        client.get(
+                            "/api/admin/access/visitors",
+                            headers={"Authorization": f"Bearer {learner_token}"},
+                        ).status_code,
+                        403,
+                    )
+                    self.assertEqual(
+                        client.get(
+                            "/api/site/progress",
+                            headers={"Authorization": f"Bearer {learner_token}"},
+                        ).status_code,
+                        200,
+                    )
+
+                    login = client.post(
+                        "/api/admin/auth/login",
+                        json={"username": "test-admin", "password": "a-secure-test-password"},
+                    )
+                    self.assertEqual(login.status_code, 200)
+                    token = login.json()["access_token"]
+                    changed = client.post(
+                        "/api/admin/auth/change-password",
+                        headers={"Authorization": f"Bearer {token}"},
+                        json={
+                            "current_password": "a-secure-test-password",
+                            "new_password": "A-new-secure-test-password-2026!",
+                        },
+                    )
+                    self.assertEqual(changed.status_code, 200)
+                    info = client.get(
+                        "/api/admin/system/info",
+                        headers={"Authorization": f"Bearer {token}"},
+                    )
+                    self.assertEqual(info.status_code, 200)
+                    self.assertEqual(info.json()["port"], 8000)
+                    self.assertEqual(
+                        client.get(
+                            "/api/admin/alerts",
+                            headers={"Authorization": f"Bearer {token}"},
+                        ).status_code,
+                        200,
+                    )
+
+    def test_access_log_and_failed_login_rule_alert(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(settings, "database_path", Path(directory) / "test.db"):
+                with patch.object(settings, "failed_login_threshold", 2):
+                    create_admin_if_missing("test-admin", hash_password("a-secure-test-password"))
+                    with TestClient(
+                        ClientAddressOverride(app, "203.0.113.25")
+                    ) as visitor_client:
+                        visitor_client.get("/api/health")
+                        for _ in range(2):
+                            result = visitor_client.post(
+                                "/api/site/auth/login",
+                                json={"username": "unknown-user", "password": "wrong-password"},
+                            )
+                            self.assertEqual(result.status_code, 401)
+
+                    with TestClient(
+                        ClientAddressOverride(app, "127.0.0.1")
+                    ) as client:
+                        with connection() as conn:
+                            access_count = conn.execute(
+                                "SELECT COUNT(*) FROM access_logs"
+                            ).fetchone()[0]
+                            failed_attempts = conn.execute(
+                                "SELECT COUNT(*) FROM login_attempts WHERE success = 0"
+                            ).fetchone()[0]
+                        self.assertGreaterEqual(access_count, 3)
+                        self.assertEqual(failed_attempts, 2)
+
+                        login = client.post(
+                            "/api/admin/auth/login",
+                            json={"username": "test-admin", "password": "a-secure-test-password"},
+                        )
+                        token = login.json()["access_token"]
+                        client.post(
+                            "/api/admin/auth/change-password",
+                            headers={"Authorization": f"Bearer {token}"},
+                            json={
+                                "current_password": "a-secure-test-password",
+                                "new_password": "A-new-secure-test-password-2026!",
+                            },
+                        )
+                        alerts = client.get(
+                            "/api/admin/access/alerts",
+                            headers={"Authorization": f"Bearer {token}"},
+                        ).json()
+                        self.assertTrue(any("failed login attempts" in item["message"] for item in alerts))
+
+    def test_blocked_address_receives_plain_403(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(settings, "database_path", Path(directory) / "test.db"):
+                with patch.object(settings, "whitelist_ips", set()):
+                    set_blocked_ip("203.0.113.25", "test block")
+                    with TestClient(
+                        ClientAddressOverride(app, "203.0.113.25")
+                    ) as client:
+                        response = client.get("/api/health")
+                        self.assertEqual(response.status_code, 403)
+                        self.assertIn("Access blocked by SectorNova Security System", response.text)
+                        with connection() as conn:
+                            logged = conn.execute(
+                                "SELECT status_code, blocked FROM access_logs "
+                                "WHERE path = '/api/health' ORDER BY id DESC LIMIT 1"
+                            ).fetchone()
+                        self.assertEqual((logged["status_code"], logged["blocked"]), (403, 1))
+
+    def test_five_failed_admin_logins_trigger_lockout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(settings, "database_path", Path(directory) / "test.db"):
+                with TestClient(ClientAddressOverride(app, "127.0.0.1")) as client:
+                    responses = [
+                        client.post(
+                            "/api/admin/auth/login",
+                            json={"username": "unknown-user", "password": "wrong-password"},
+                        )
+                        for _ in range(5)
+                    ]
+                    self.assertEqual([response.status_code for response in responses[:4]], [401] * 4)
+                    self.assertEqual(responses[4].status_code, 429)
+                    self.assertEqual(responses[4].headers.get("retry-after"), "900")
+
+    def test_alert_websocket_requires_admin_authentication(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(settings, "database_path", Path(directory) / "test.db"):
+                with TestClient(app) as client:
+                    with self.assertRaises(WebSocketDisconnect):
+                        with client.websocket_connect("/api/admin/ws/alerts"):
+                            pass
+
+
+if __name__ == "__main__":
+    unittest.main()

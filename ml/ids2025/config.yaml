@@ -1,0 +1,324 @@
+# IDS2025 pipeline configuration.
+# All paths are relative to the project root unless absolute.
+project: SectorNova Security System
+dataset: IDS2025
+paths:
+  raw_dir: data/raw/IDS2025
+  processed_dir: data/processed/ids2025
+  raw_parquet_dir: data/processed/ids2025/raw_parquet
+  clean_parquet: data/processed/ids2025/clean.parquet
+  split_dir: data/processed/ids2025/splits
+  model_dir: ml/models/ids2025
+  registry: ml/models/registry.json
+  inspect_report: docs/ids2025_report.md
+  inspect_summary: data/processed/ids2025/inspect_summary.json
+  clean_report: data/processed/ids2025/clean_report.json
+  replay_report: docs/ids2025_replay.md
+  label_map: ml/ids2025/label_map.yaml
+
+inspect:
+  chunksize: 250000
+  # Columns are detected from the files, then checked against these hints.
+  label_column: Label
+  timestamp_column: Timestamp
+  timestamp_dayfirst: true
+  candidate_label_columns: [Label, label, Class, class]
+  candidate_timestamp_columns: [Timestamp, timestamp, Time, time]
+  identifier_columns: [Flow ID, Src IP, Dst IP, Src Port, Timestamp]
+  # Columns that physically cannot be negative. Checked against actual headers.
+  non_negative_columns:
+    - Dst Port
+    - Flow Duration
+    - Tot Fwd Pkts
+    - Tot Bwd Pkts
+    - TotLen Fwd Pkts
+    - TotLen Bwd Pkts
+    - Fwd Pkt Len Max
+    - Fwd Pkt Len Min
+    - Fwd Pkt Len Mean
+    - Fwd Pkt Len Std
+    - Bwd Pkt Len Max
+    - Bwd Pkt Len Min
+    - Bwd Pkt Len Mean
+    - Bwd Pkt Len Std
+    - Flow Byts/s
+    - Flow Pkts/s
+    - Flow IAT Mean
+    - Flow IAT Std
+    - Flow IAT Max
+    - Flow IAT Min
+    - Fwd IAT Tot
+    - Fwd IAT Mean
+    - Fwd IAT Std
+    - Fwd IAT Max
+    - Fwd IAT Min
+    - Bwd IAT Tot
+    - Bwd IAT Mean
+    - Bwd IAT Std
+    - Bwd IAT Max
+    - Bwd IAT Min
+    - Fwd PSH Flags
+    - Bwd PSH Flags
+    - Fwd URG Flags
+    - Bwd URG Flags
+    - Fwd Header Len
+    - Bwd Header Len
+    - Fwd Pkts/s
+    - Bwd Pkts/s
+    - Pkt Len Min
+    - Pkt Len Max
+    - Pkt Len Mean
+    - Pkt Len Std
+    - Pkt Len Var
+    - FIN Flag Cnt
+    - SYN Flag Cnt
+    - RST Flag Cnt
+    - PSH Flag Cnt
+    - ACK Flag Cnt
+    - URG Flag Cnt
+    - CWE Flag Count
+    - ECE Flag Cnt
+    - Down/Up Ratio
+    - Pkt Size Avg
+    - Fwd Seg Size Avg
+    - Bwd Seg Size Avg
+    - Fwd Byts/b Avg
+    - Fwd Pkts/b Avg
+    - Fwd Blk Rate Avg
+    - Bwd Byts/b Avg
+    - Bwd Pkts/b Avg
+    - Bwd Blk Rate Avg
+    - Subflow Fwd Pkts
+    - Subflow Fwd Byts
+    - Subflow Bwd Pkts
+    - Subflow Bwd Byts
+    - Fwd Act Data Pkts
+    - Fwd Seg Size Min
+    - Active Mean
+    - Active Std
+    - Active Max
+    - Active Min
+    - Idle Mean
+    - Idle Std
+    - Idle Max
+    - Idle Min
+
+# Live-compatible feature contract. Every feature here is computed by
+# backend/app/services/flow_builder.py from packet events, in the same units
+# as the IDS2025 (CICFlowMeter-style) CSV columns.
+# Units: Flow Duration and all IAT columns are microseconds; rates are per second.
+live_features:
+  - Dst Port
+  - Protocol
+  - Flow Duration
+  - Tot Fwd Pkts
+  - Tot Bwd Pkts
+  - TotLen Fwd Pkts
+  - TotLen Bwd Pkts
+  - Fwd Pkt Len Max
+  - Fwd Pkt Len Min
+  - Fwd Pkt Len Mean
+  - Fwd Pkt Len Std
+  - Bwd Pkt Len Max
+  - Bwd Pkt Len Min
+  - Bwd Pkt Len Mean
+  - Bwd Pkt Len Std
+  - Flow Byts/s
+  - Flow Pkts/s
+  - Flow IAT Mean
+  - Flow IAT Std
+  - Flow IAT Max
+  - Flow IAT Min
+  - Fwd IAT Tot
+  - Fwd IAT Mean
+  - Fwd IAT Std
+  - Fwd IAT Max
+  - Fwd IAT Min
+  - Bwd IAT Tot
+  - Bwd IAT Mean
+  - Bwd IAT Std
+  - Bwd IAT Max
+  - Bwd IAT Min
+  - Fwd PSH Flags
+  - Bwd PSH Flags
+  - Fwd URG Flags
+  - Bwd URG Flags
+  - Fwd Header Len
+  - Bwd Header Len
+  - Fwd Pkts/s
+  - Bwd Pkts/s
+  - Pkt Len Min
+  - Pkt Len Max
+  - Pkt Len Mean
+  - Pkt Len Std
+  - Pkt Len Var
+  - FIN Flag Cnt
+  - SYN Flag Cnt
+  - RST Flag Cnt
+  - PSH Flag Cnt
+  - ACK Flag Cnt
+  - URG Flag Cnt
+  - Pkt Size Avg
+  - Fwd Seg Size Avg
+  - Bwd Seg Size Avg
+  - Init Fwd Win Byts
+  - Init Bwd Win Byts
+  - Fwd Act Data Pkts
+
+categorical_features: [Dst Port, Protocol]
+identifier_columns: [Flow ID, Src IP, Dst IP, Src Port, Timestamp]
+metadata_columns:
+  - Timestamp
+  - source_file
+  - capture_day
+  - original_label
+  - label
+  - binary_label
+  - row_hash
+
+feature_units:
+  Flow Duration: microseconds
+  Flow IAT Mean: microseconds
+  Flow IAT Std: microseconds
+  Flow IAT Max: microseconds
+  Flow IAT Min: microseconds
+  Fwd IAT Tot: microseconds
+  Fwd IAT Mean: microseconds
+  Fwd IAT Std: microseconds
+  Fwd IAT Max: microseconds
+  Fwd IAT Min: microseconds
+  Bwd IAT Tot: microseconds
+  Bwd IAT Mean: microseconds
+  Bwd IAT Std: microseconds
+  Bwd IAT Max: microseconds
+  Bwd IAT Min: microseconds
+  Flow Byts/s: bytes/second
+  Flow Pkts/s: packets/second
+  Fwd Pkts/s: packets/second
+  Bwd Pkts/s: packets/second
+  timestamps: seconds (converted to microseconds for duration/IAT features)
+
+cleaning:
+  numeric_downcast: float32
+  replace_inf_with_nan: true
+  negative_to_nan: true
+  drop_duplicate_rows: true
+  drop_constant_columns: true
+  drop_invalid_timestamps: true
+  valid_timestamp_min: "2018-01-01"
+  valid_timestamp_max: "2019-12-31"
+
+split:
+  mode: leak_free
+  # Files used entirely for training: earlier capture days.
+  train_files:
+    - DoS1-Thursday-15-02-2018.csv
+    - DDoS1-Tuesday-20-02-2018.csv
+    - Web1-Thursday-22-02-2018.csv
+    - Infil1-Wednesday-28-02-2018.csv
+  # Later capture days held out; each is split into validation/test time blocks per label.
+  val_test_files:
+    - DoS2-Friday-16-02-2018.csv
+    - DDoS2-Wednesday-21-02-2018.csv
+    - Web2-Friday-23-02-2018.csv
+    - Infil2-Thursday-01-03-2018.csv
+  # Classes present on only one day: split that day/run by contiguous time blocks.
+  single_day_files:
+    - Bruteforce-Wednesday-14-02-2018.csv
+    - Botnet-Friday-02-03-2018.csv
+  single_day_blocks: [0.60, 0.20, 0.20]
+  val_test_blocks: [0.50, 0.50]
+
+training:
+  seeds: [42, 43, 44]
+  quick_sample_fraction: 0.15
+  # Memory-safe caps for candidate training. Quick mode scales these by
+  # quick_sample_fraction. All rare classes get at least min_per_class rows
+  # (when available) before the remaining budget is allocated proportionally.
+  # Full mode keeps the two strongest candidates at 200k rows; the 7.3 GB
+  # target machine cannot fit 3 seeds x 8 models at the millions-of-rows scale
+  # alongside the 1.4M-row validation frame, and the leak-free split already
+  # holds out entire capture days.
+  model_row_caps:
+    LogisticRegression: 60000
+    DecisionTree: 120000
+    RandomForest: 100000
+    ExtraTrees: 100000
+    XGBoost: 200000
+    LightGBM: 200000
+    MLP: 40000
+    IsolationForest: 120000
+  tuning_row_caps:
+    LogisticRegression: 40000
+    DecisionTree: 80000
+    RandomForest: 60000
+    ExtraTrees: 60000
+    XGBoost: 120000
+    LightGBM: 120000
+    MLP: 30000
+    IsolationForest: 60000
+  sampling:
+    full_min_per_class: 500
+    quick_min_per_class: 150
+    # Before any model fit, a single reusable TRAIN pool is sampled and the
+    # full 3.8M-row train frame is released (keeps peak RAM under the 7 GB
+    # target). Each rare class receives at least rare_priority_fraction of the
+    # pool budget (capped at its available rows) before the rest is allocated
+    # proportionally. A small floor keeps tiny classes represented without
+    # over-weighting them relative to the real capture-day distribution.
+    rare_priority_fraction: 0.01
+    seed: 42
+  tuning:
+    quick:
+      trials: 4
+      time_budget_seconds: 20
+    full:
+      trials: 8
+      time_budget_seconds: 45
+  mlp:
+    hidden_layer_sizes: [64, 32]
+    alpha: 0.0001
+    max_iter: 70
+  balance_experiment:
+    max_rows: 30000
+    quick_max_rows: 15000
+    quick_trials: 3
+    full_trials: 6
+
+calibration:
+  method: isotonic
+  validation_fraction: 0.50
+
+thresholds:
+  target_normal_fpr: 0.01
+  min_attack_threshold: 0.50
+  max_attack_threshold: 0.999
+  grid_size: 199
+
+design_comparison:
+  candidate_models: [LightGBM, XGBoost]
+  select_metric: macro_f1
+
+inference:
+  latency_target_ms: 5.0
+  explanation_latency_target_ms: 200.0
+
+prevention:
+  default_dry_run: true
+  temporary_block_seconds: 900
+  severity:
+    Normal: Low
+    DoS: High
+    DDoS: Critical
+    BruteForce: High
+    WebAttack: High
+    Botnet: Critical
+    Infiltration: Critical
+  high_confidence_actions:
+    DoS: auto_block
+    DDoS: auto_block
+    BruteForce: auto_block
+    WebAttack: block_and_alert
+    Botnet: block_and_alert
+    Infiltration: block_and_alert
+  low_confidence_action: alert_only
