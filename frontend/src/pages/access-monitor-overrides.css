@@ -16,3 +16,86 @@
 .access-user-agent-detail {
   overflow-wrap: anywhere;
 }
+
+.access-activity-row:focus-visible {
+  outline: 1px solid #42d6b3;
+  outline-offset: -1px;
+}
+
+.access-activity-backdrop {
+  z-index: var(--z-modal);
+}
+
+.access-port-note {
+  padding: 10px 12px;
+  border: 1px solid #6b5933;
+  border-radius: 6px;
+  background: #302a1e;
+  color: #f0d39a;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.access-port-details {
+  border: 1px solid #202e41;
+  border-radius: 6px;
+  padding: 0 12px;
+}
+
+.access-port-details > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 11px 0;
+  border-bottom: 1px solid #202e41;
+  font-size: 12px;
+}
+
+.access-port-details > div:last-child {
+  border-bottom: 0;
+}
+
+.access-port-details span {
+  color: #8291a6;
+}
+
+.access-port-details b {
+  color: #e8edf5;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.access-activity-raw-detail {
+  color: #a7b3c3;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.access-timeline-event {
+  display: grid;
+  gap: 5px;
+  width: 100%;
+  text-align: left;
+  border: 0;
+  border-left: 2px solid #42d6b3;
+  padding: 8px 12px;
+  background: #0e1726;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.access-timeline-event:hover {
+  background: #132033;
+}
+
+.access-timeline-event small,
+.access-timeline-event span {
+  color: #8694a7;
+  font-size: 10px;
+}
+
+.access-timeline-event b {
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}

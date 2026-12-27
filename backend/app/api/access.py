@@ -179,6 +179,15 @@ def visitors(
     return rows
 
 
+def _visitor_event_port_columns(conn) -> tuple[str, str]:
+    columns = {
+        row["name"] for row in conn.execute("PRAGMA table_info(visitor_events)")
+    }
+    source = "src_port" if "src_port" in columns else "NULL AS src_port"
+    protocol = "protocol" if "protocol" in columns else "'' AS protocol"
+    return source, protocol
+
+
 @router.get("/visitors/{ip}")
 def visitor_detail(ip: str) -> dict:
     ip = unquote(ip)
@@ -186,8 +195,18 @@ def visitor_detail(ip: str) -> dict:
     if not visitor:
         raise HTTPException(status_code=404, detail="Visitor not found")
     with connection() as conn:
+        columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(visitor_events)")
+        }
+        extras = []
+        if "src_port" not in columns:
+            extras.append("NULL AS src_port")
+        if "protocol" not in columns:
+            extras.append("'' AS protocol")
+        select_extra = f", {', '.join(extras)}" if extras else ""
         events = conn.execute(
-            "SELECT * FROM visitor_events WHERE client_ip = ? ORDER BY timestamp DESC LIMIT 1000",
+            f"SELECT *{select_extra} FROM visitor_events "
+            "WHERE client_ip = ? ORDER BY timestamp DESC LIMIT 1000",
             (ip,),
         ).fetchall()
         alerts = conn.execute(
@@ -294,10 +313,12 @@ def reachability_diagnostics() -> dict:
 @router.get("/network-activity")
 def network_activity(limit: int = Query(default=100, ge=1, le=500)) -> list[dict]:
     with connection() as conn:
+        source_port_column, protocol_column = _visitor_event_port_columns(conn)
         rows = conn.execute(
             "SELECT id, timestamp, peer_ip, client_ip, dest_ip, dest_port, "
             "interface_name, network_type, ip_version, layer, details, "
-            "via_tunnel, tunnel_hostname, country "
+            f"via_tunnel, tunnel_hostname, country, {source_port_column}, "
+            f"{protocol_column} "
             "FROM visitor_events WHERE layer IN ('TCP', 'PACKET', 'FIREWALL-DROP') "
             "ORDER BY timestamp DESC, id DESC LIMIT ?",
             (limit,),

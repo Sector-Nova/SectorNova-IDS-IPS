@@ -123,6 +123,7 @@ def initialize_database() -> None:
                 client_ip TEXT NOT NULL,
                 dest_ip TEXT NOT NULL DEFAULT '',
                 dest_port INTEGER,
+                src_port INTEGER,
                 interface_name TEXT NOT NULL DEFAULT '',
                 network_type TEXT NOT NULL DEFAULT 'unknown',
                 ip_version INTEGER,
@@ -136,6 +137,7 @@ def initialize_database() -> None:
                 blocked INTEGER NOT NULL DEFAULT 0,
                 behind_nat INTEGER NOT NULL DEFAULT 0,
                 details TEXT NOT NULL DEFAULT '',
+                protocol TEXT NOT NULL DEFAULT '',
                 via_tunnel TEXT NOT NULL DEFAULT 'direct',
                 tunnel_hostname TEXT NOT NULL DEFAULT '',
                 country TEXT,
@@ -227,6 +229,8 @@ def _migrate_visitor_events(conn: sqlite3.Connection) -> None:
         "tunnel_hostname": "TEXT NOT NULL DEFAULT ''",
         "country": "TEXT",
         "source": "TEXT NOT NULL DEFAULT 'visitor'",
+        "src_port": "INTEGER",
+        "protocol": "TEXT NOT NULL DEFAULT ''",
     }
     for column, definition in additions.items():
         if column not in columns:
