@@ -101,7 +101,8 @@ def initialize_database() -> None:
                 via_tunnel TEXT NOT NULL DEFAULT 'direct',
                 tunnel_hostname TEXT NOT NULL DEFAULT '',
                 country TEXT,
-                source TEXT NOT NULL DEFAULT 'visitor'
+                source TEXT NOT NULL DEFAULT 'visitor',
+                device_id TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_access_logs_ip_time
                 ON access_logs(client_ip, timestamp);
@@ -141,7 +142,8 @@ def initialize_database() -> None:
                 via_tunnel TEXT NOT NULL DEFAULT 'direct',
                 tunnel_hostname TEXT NOT NULL DEFAULT '',
                 country TEXT,
-                source TEXT NOT NULL DEFAULT 'visitor'
+                source TEXT NOT NULL DEFAULT 'visitor',
+                device_id TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_visitor_events_ip_time
                 ON visitor_events(client_ip, timestamp);
@@ -165,6 +167,10 @@ def initialize_database() -> None:
         _migrate_users(conn)
         _migrate_access_logs(conn)
         _migrate_visitor_events(conn)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_visitor_events_device_time "
+            "ON visitor_events(device_id, timestamp)"
+        )
         _migrate_blocked_ips(conn)
         if conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'login_events'"
@@ -216,6 +222,7 @@ def _migrate_access_logs(conn: sqlite3.Connection) -> None:
         "tunnel_hostname": "TEXT NOT NULL DEFAULT ''",
         "country": "TEXT",
         "source": "TEXT NOT NULL DEFAULT 'visitor'",
+        "device_id": "TEXT NOT NULL DEFAULT ''",
     }
     for column, definition in additions.items():
         if column not in columns:
@@ -229,6 +236,7 @@ def _migrate_visitor_events(conn: sqlite3.Connection) -> None:
         "tunnel_hostname": "TEXT NOT NULL DEFAULT ''",
         "country": "TEXT",
         "source": "TEXT NOT NULL DEFAULT 'visitor'",
+        "device_id": "TEXT NOT NULL DEFAULT ''",
         "src_port": "INTEGER",
         "protocol": "TEXT NOT NULL DEFAULT ''",
     }
@@ -506,8 +514,8 @@ def record_access_log(event: dict) -> int:
             "query_string, status_code, response_time_ms, user_agent, username, "
             "portal, blocked, peer_ip, dest_ip, dest_port, interface_name, "
             "network_type, ip_version, behind_nat, layer, via_tunnel, "
-            "tunnel_hostname, country, source) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "tunnel_hostname, country, source, device_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 event["timestamp"], event["client_ip"], event["method"],
                 event["path"], event["query_string"], event["status_code"],
@@ -520,14 +528,15 @@ def record_access_log(event: dict) -> int:
                 event.get("via_tunnel", "direct"),
                 event.get("tunnel_hostname", ""), event.get("country"),
                 event.get("source", "visitor"),
+                event.get("device_id", ""),
             ),
         )
         conn.execute(
             "INSERT INTO visitor_events (timestamp, peer_ip, client_ip, dest_ip, "
             "dest_port, interface_name, network_type, ip_version, layer, method, "
             "path, status_code, user_agent, username, portal, blocked, behind_nat, "
-            "via_tunnel, tunnel_hostname, country, source) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'HTTP', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "via_tunnel, tunnel_hostname, country, source, device_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'HTTP', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 event["timestamp"], event.get("peer_ip", ""), event["client_ip"],
                 event.get("dest_ip", ""), event.get("dest_port"),
@@ -538,6 +547,7 @@ def record_access_log(event: dict) -> int:
                 event.get("via_tunnel", "direct"),
                 event.get("tunnel_hostname", ""), event.get("country"),
                 event.get("source", "visitor"),
+                event.get("device_id", ""),
             ),
         )
         return int(cursor.lastrowid)
@@ -549,8 +559,8 @@ def record_visitor_event(event: dict) -> bool:
             "INSERT OR IGNORE INTO visitor_events (timestamp, peer_ip, client_ip, dest_ip, "
             "dest_port, interface_name, network_type, ip_version, layer, method, "
             "path, status_code, user_agent, username, portal, blocked, behind_nat, details, "
-            "via_tunnel, tunnel_hostname, country, source) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "via_tunnel, tunnel_hostname, country, source, device_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 event["timestamp"], event.get("peer_ip", event["client_ip"]),
                 event["client_ip"], event.get("dest_ip", ""),
@@ -564,6 +574,7 @@ def record_visitor_event(event: dict) -> bool:
                 event.get("via_tunnel", "direct"),
                 event.get("tunnel_hostname", ""), event.get("country"),
                 event.get("source", "visitor"),
+                event.get("device_id", ""),
             ),
         )
         return cursor.rowcount > 0
@@ -584,6 +595,7 @@ def record_login_event(
     tunnel_hostname: str = "",
     country: str | None = None,
     source: str = "visitor",
+    device_id: str = "",
 ) -> None:
     event_time = timestamp or time.time()
     with connection() as conn:
@@ -596,13 +608,13 @@ def record_login_event(
         conn.execute(
             "INSERT INTO visitor_events (timestamp, peer_ip, client_ip, interface_name, "
             "network_type, ip_version, layer, user_agent, username, portal, status_code, "
-            "via_tunnel, tunnel_hostname, country, source) "
-            "VALUES (?, ?, ?, ?, ?, ?, 'HTTP', ?, ?, ?, ?, ?, ?, ?, ?)",
+            "via_tunnel, tunnel_hostname, country, source, device_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, 'HTTP', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 event_time, peer_ip or client_ip, client_ip, interface_name,
                 network_type, ip_version, user_agent, username, portal,
                 200 if success else 401,
-                via_tunnel, tunnel_hostname, country, source,
+                via_tunnel, tunnel_hostname, country, source, device_id,
             ),
         )
 

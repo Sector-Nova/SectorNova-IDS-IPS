@@ -177,7 +177,8 @@ export default function AccessMonitor() {
     network_type: "", via_tunnel: "", interface: "", ip_version: "", status: "", hours: "24",
   });
   const [search, setSearch] = useState("");
-  const [selectedIp, setSelectedIp] = useState("");
+  const [selectedVisitorKey, setSelectedVisitorKey] = useState("");
+  const [selectedVisitorLabel, setSelectedVisitorLabel] = useState("");
   const [detail, setDetail] = useState(null);
   const [selectedActivity, setSelectedActivity] = useState(null);
   const [page, setPage] = useState(0);
@@ -185,7 +186,7 @@ export default function AccessMonitor() {
   const [connected, setConnected] = useState(false);
   const detailOpenRef = useRef(false);
   const restoreScrollRef = useRef(null);
-  detailOpenRef.current = Boolean(selectedIp || selectedActivity);
+  detailOpenRef.current = Boolean(selectedVisitorKey || selectedActivity);
   const pageSize = 25;
 
   const applyRefreshPayload = useCallback((payload) => {
@@ -271,14 +272,16 @@ export default function AccessMonitor() {
   }, [refresh]);
 
   useEffect(() => {
-    if (!selectedIp) {
+    if (!selectedVisitorKey) {
       setDetail(null);
-      return;
+      return undefined;
     }
-    client.get(`/api/admin/access/visitors/${encodeURIComponent(selectedIp)}`)
-      .then(({ data }) => setDetail(data))
-      .catch(() => setDetail(null));
-  }, [selectedIp]);
+    let active = true;
+    client.get(`/api/admin/access/visitors/${encodeURIComponent(selectedVisitorKey)}`)
+      .then(({ data }) => { if (active) setDetail(data); })
+      .catch(() => { if (active) setDetail(null); });
+    return () => { active = false; };
+  }, [selectedVisitorKey]);
 
   function captureScrollSnapshot() {
     restoreScrollRef.current = {
@@ -290,13 +293,14 @@ export default function AccessMonitor() {
     };
   }
 
-  function openVisitor(ip) {
-    if (!selectedIp && !selectedActivity) captureScrollSnapshot();
-    setSelectedIp(ip);
+  function openVisitor(visitor) {
+    if (!selectedVisitorKey && !selectedActivity) captureScrollSnapshot();
+    setSelectedVisitorKey(visitor.visitor_key || visitor.device_id || visitor.client_ip);
+    setSelectedVisitorLabel(visitor.client_ip);
   }
 
   function openActivity(event) {
-    if (!selectedIp && !selectedActivity) captureScrollSnapshot();
+    if (!selectedVisitorKey && !selectedActivity) captureScrollSnapshot();
     setSelectedActivity(event);
   }
 
@@ -305,27 +309,29 @@ export default function AccessMonitor() {
   }
 
   function closeVisitor() {
-    setSelectedIp("");
+    setSelectedVisitorKey("");
+    setSelectedVisitorLabel("");
     setSelectedActivity(null);
     setDetail(null);
   }
 
   useEffect(() => {
-    if (!selectedIp && !selectedActivity) return undefined;
+    if (!selectedVisitorKey && !selectedActivity) return undefined;
     const onKeyDown = (keyEvent) => {
       if (keyEvent.key !== "Escape") return;
       if (selectedActivity) setSelectedActivity(null);
       else {
-        setSelectedIp("");
+        setSelectedVisitorKey("");
+        setSelectedVisitorLabel("");
         setDetail(null);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [selectedIp, selectedActivity]);
+  }, [selectedVisitorKey, selectedActivity]);
 
   useLayoutEffect(() => {
-    if (selectedIp || selectedActivity) return;
+    if (selectedVisitorKey || selectedActivity) return;
     const snapshot = restoreScrollRef.current;
     if (!snapshot) return;
     restoreScrollRef.current = null;
@@ -336,14 +342,14 @@ export default function AccessMonitor() {
         node.scrollTop = top;
       }
     });
-  }, [selectedIp, selectedActivity, visitors, activity, interfaces, networkStats]);
+  }, [selectedVisitorKey, selectedActivity, visitors, activity, interfaces, networkStats]);
 
   const filtered = useMemo(() => visitors.filter((visitor) => {
     if (!search) return true;
     const activityText = (visitor.activities || [])
       .map((activity) => `${activity.method} ${activity.path}`)
       .join(" ");
-    return `${visitor.client_ip} ${visitor.via_tunnel} ${visitor.country || ""} ${visitor.interfaces_seen_on.join(" ")} ${visitor.network_type} ${activityText}`
+    return `${visitor.client_ip} ${(visitor.ip_addresses || []).join(" ")} ${visitor.device_id || ""} ${visitor.via_tunnel} ${visitor.country || ""} ${visitor.interfaces_seen_on.join(" ")} ${visitor.network_type} ${activityText}`
       .toLowerCase().includes(search.toLowerCase());
   }), [visitors, search]);
   const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
@@ -351,12 +357,13 @@ export default function AccessMonitor() {
   const time = (value) => value ? new Date(value * 1000).toLocaleString() : "—";
 
   async function addAction(path, message) {
-    if (!selectedIp) return;
+    const targetIp = detail?.client_ip || selectedVisitorLabel;
+    if (!targetIp || !selectedVisitorKey) return;
     try {
-      await client.post(path, { ip: selectedIp, reason: `${message} from Access Monitor` });
-      setNotice(`${selectedIp} ${message.toLowerCase()}.`);
+      await client.post(path, { ip: targetIp, reason: `${message} from Access Monitor` });
+      setNotice(`${targetIp} ${message.toLowerCase()}.`);
       await refresh();
-      const { data } = await client.get(`/api/admin/access/visitors/${encodeURIComponent(selectedIp)}`);
+      const { data } = await client.get(`/api/admin/access/visitors/${encodeURIComponent(selectedVisitorKey)}`);
       setDetail(data);
     } catch (error) {
       setNotice(error.response?.data?.detail || `Could not ${message.toLowerCase()} this address.`);
@@ -400,12 +407,14 @@ export default function AccessMonitor() {
         <select aria-label="Status filter" value={filters.status} onChange={(event) => updateFilter("status", event.target.value)}><option value="">All statuses</option><option value="allowed">Allowed</option><option value="suspicious">Suspicious</option><option value="blocked">Blocked</option></select>
         <select aria-label="Time range filter" value={filters.hours} onChange={(event) => updateFilter("hours", event.target.value)}><option value="1">Last hour</option><option value="24">Last 24 hours</option><option value="168">Last 7 days</option><option value="">All time</option></select>
       </div>
-      <div className="table-wrap"><table className="access-visitors-table"><thead><tr><th>ACADEMY DEVICE IP / LAYER</th><th>ACADEMY ACTIVITIES (TIME · METHOD · PAGE · STATUS)</th><th>VIA</th><th>COUNTRY</th><th>NETWORK</th><th>INTERFACE</th><th>USER AGENT</th><th>DESTINATION</th><th>FIRST / LAST SEEN</th><th>REQUESTS</th><th>PACKETS</th><th>FAILED LOGINS</th><th>STATUS / RISK</th></tr></thead><tbody>
+      <div className="table-wrap"><table className="access-visitors-table"><thead><tr><th>ACADEMY DEVICE IP / LAYER</th><th>ACADEMY ACTIVITY</th><th>VIA</th><th>COUNTRY</th><th>NETWORK</th><th>INTERFACE</th><th>USER AGENT</th><th>DESTINATION</th><th>FIRST / LAST SEEN</th><th>REQUESTS</th><th>PACKETS</th><th>FAILED LOGINS</th><th>STATUS / RISK</th></tr></thead><tbody>
         {rows.map((visitor) => {
           const activities = visitor.activities || [];
-          return <tr key={visitor.client_ip} className={`access-click-row access-${visitor.status}`} onClick={() => openVisitor(visitor.client_ip)}>
-          <td><button className="access-ip-button mono" onClick={(event) => { event.stopPropagation(); openVisitor(visitor.client_ip); }}>{visitor.client_ip}</button><div className="access-layer-list">{visitor.layers_seen.map((layer) => <span className="access-layer-badge" key={layer}>{layer}</span>)}</div></td>
-          <td className="access-activities-cell">{activities.slice(0, 3).map((activity) => <button type="button" className="access-activity-item" key={activity.id} title="Open activity details" onClick={(event) => { event.stopPropagation(); openActivity(activity); }}><small>{time(activity.timestamp)}</small><span><b>{activity.method || "—"}</b> <span className="mono">{activity.path || "—"}</span></span><span className="access-activity-status">Status {activity.status_code ?? "—"}</span></button>)}{!activities.length && <span className="muted">No device activity yet</span>}{activities.length > 3 && <small className="access-subline">+{activities.length - 3} more — open IP for all activities</small>}</td>
+          const lastActivity = activities[0]?.timestamp ?? visitor.last_seen;
+          const visitorKey = visitor.visitor_key || visitor.device_id || visitor.client_ip;
+          return <tr key={visitorKey} className={`access-click-row access-${visitor.status}`} onClick={() => openVisitor(visitor)}>
+          <td><button className="access-ip-button mono" title={visitor.client_ip} onClick={(event) => { event.stopPropagation(); openVisitor(visitor); }}>{visitor.client_ip}</button><span className="access-layer-list">{visitor.layers_seen.map((layer) => <span className="access-layer-badge" key={layer}>{layer}</span>)}</span></td>
+          <td className="access-activities-cell">{activities.length ? <><b className="access-activity-count">{visitor.total_requests} {visitor.total_requests === 1 ? "request" : "requests"}</b><small className="access-subline" title={time(lastActivity)}>Last {time(lastActivity)}</small></> : <span className="muted">No device activity yet</span>}</td>
           <td><span className={`access-network-badge via-${visitor.via_tunnel || "direct"}`}>{visitor.via_tunnel === "direct" && visitor.network_type === "lan" ? "Direct LAN" : VIA_LABELS[visitor.via_tunnel] || "Direct"}</span>{visitor.tunnel_hostname && <small className="access-subline">{visitor.tunnel_hostname}</small>}</td>
           <td>{visitor.country || "—"}</td>
           <td><span className={`access-network-badge network-${visitor.network_type}`}>{NETWORK_LABELS[visitor.network_type] || visitor.network_type}</span>{visitor.ip_version === 6 && <span className="access-network-badge">IPv6</span>}{visitor.behind_nat ? <small className="access-hidden-ip">Real device IP hidden by NAT. Use Bridged/Host-Only or a routed network.</small> : null}</td>
@@ -424,10 +433,10 @@ export default function AccessMonitor() {
         {activity.map((event) => <tr key={event.id} className="access-click-row access-activity-row" tabIndex={0} onClick={() => openActivity(event)} onKeyDown={(keyEvent) => { if (keyEvent.key === "Enter" || keyEvent.key === " ") { keyEvent.preventDefault(); openActivity(event); } }}><td>{time(event.timestamp)}</td><td className="mono">{event.client_ip}</td><td><span className={`access-network-badge network-${event.network_type}`}>{NETWORK_LABELS[event.network_type] || event.network_type}</span></td><td>{event.layer}</td><td className="mono">{event.dest_ip || "—"}</td><td>{event.interface_name || "unknown"}</td><td className="access-activity-detail" title={stripPortDetails(event.details)}>{stripPortDetails(event.details)}</td></tr>)}
       </tbody></table>{!activity.length && <div className="empty">No non-HTTP connection attempts have been observed.</div>}</div>
     </section>
-    {selectedIp && createPortal(<div className="access-drawer-backdrop" onClick={closeVisitor}><aside className="access-drawer" role="dialog" aria-modal="true" aria-label="Visitor timeline" onClick={(event) => event.stopPropagation()}><button className="access-close" onClick={closeVisitor} aria-label="Close visitor timeline">×</button><div className="eyebrow">VISITOR TIMELINE</div><h2 className="mono">{selectedIp}</h2>
-      {detail ? <><p>Status: <b>{detail.status}</b> · Risk: <b>{detail.risk_score}</b> · Network: {NETWORK_LABELS[detail.network_type] || detail.network_type}</p><p>Via: {VIA_LABELS[detail.via_tunnel] || "Direct"} · Country: {detail.country || "not available"} · Peer: <span className="mono">{detail.last_peer_ip}</span></p>{detail.behind_nat && <p className="access-nat-warning">{detail.unknown_source_note}</p>}<p>Interface(s): {detail.interfaces_seen_on.join(", ") || "unknown"}</p><p>Reverse DNS: {detail.reverse_dns || "not resolved"} · Source MAC: {detail.source_mac || "not in ARP cache"}</p><div className="access-drawer-actions"><button className="quiet-button" onClick={() => addAction("/api/admin/prevention/blocked", "Block")}>Block IP</button><button className="secondary-button" onClick={() => addAction("/api/admin/access/whitelist", "Whitelist")}>Whitelist IP</button></div>
+    {selectedVisitorKey && createPortal(<div className="access-drawer-backdrop" onClick={closeVisitor}><aside className="access-drawer" role="dialog" aria-modal="true" aria-label="Visitor timeline" onClick={(event) => event.stopPropagation()}><button className="access-close" onClick={closeVisitor} aria-label="Close visitor timeline">×</button><div className="eyebrow">VISITOR TIMELINE</div><h2 className="mono">{detail?.client_ip || selectedVisitorLabel || selectedVisitorKey}</h2>
+      {detail ? <><div className="access-device-addresses"><p><span>IPv4</span><b className="mono">{(detail.ipv4_addresses || []).join(", ") || "—"}</b></p><p><span>IPv6</span><b className="mono">{(detail.ipv6_addresses || []).join(", ") || "—"}</b></p></div><p>Status: <b>{detail.status}</b> · Risk: <b>{detail.risk_score}</b> · Network: {NETWORK_LABELS[detail.network_type] || detail.network_type}</p><p>Via: {VIA_LABELS[detail.via_tunnel] || "Direct"} · Country: {detail.country || "not available"} · Peer: <span className="mono">{detail.last_peer_ip}</span></p>{detail.behind_nat && <p className="access-nat-warning">{detail.unknown_source_note}</p>}<p>Interface(s): {detail.interfaces_seen_on.join(", ") || "unknown"}</p><p>Reverse DNS: {detail.reverse_dns || "not resolved"} · Source MAC: {detail.source_mac || "not in ARP cache"}</p><div className="access-drawer-actions"><button className="quiet-button" onClick={() => addAction("/api/admin/prevention/blocked", "Block")}>Block IP</button><button className="secondary-button" onClick={() => addAction("/api/admin/access/whitelist", "Whitelist")}>Whitelist IP</button></div>
         <h3>Matching alerts</h3>{detail.alerts.map((alert) => <p key={alert.id} className="access-drawer-alert">{alert.message}</p>)}{!detail.alerts.length && <p className="muted">No matching alerts.</p>}
-        <h3>Academy activities</h3><div className="access-timeline">{detail.timeline.map((event) => <button type="button" key={event.id} className="access-timeline-event" onClick={(clickEvent) => { clickEvent.stopPropagation(); openActivity(event); }}><small>{time(event.timestamp)} · {event.layer}</small><b>{event.method || "—"} {event.path || "—"}</b><span>Status {event.status_code ?? "—"} · {event.peer_ip} → {event.dest_ip} · {event.interface_name || "interface unknown"}</span>{event.user_agent && <span className="access-user-agent-detail">User-Agent: {event.user_agent}</span>}</button>)}{!detail.timeline.length && <p className="muted">No device activity yet</p>}</div>
+        <h3>Academy activities</h3>{detail.timeline.length ? <div className="access-activity-table-wrap"><table className="access-activity-table"><thead><tr><th>TIME</th><th>METHOD</th><th>PAGE</th><th>STATUS</th></tr></thead><tbody>{detail.timeline.map((event) => <tr key={event.id} className="access-activity-timeline-row" tabIndex={0} title={`${event.client_ip || "—"} · Open activity details`} onClick={(clickEvent) => { clickEvent.stopPropagation(); openActivity(event); }} onKeyDown={(keyEvent) => { if (keyEvent.key === "Enter" || keyEvent.key === " ") { keyEvent.preventDefault(); openActivity(event); } }}><td>{time(event.timestamp)}</td><td><b>{event.method || "—"}</b></td><td className="mono">{event.path || "—"}</td><td>{event.status_code ?? "—"}</td></tr>)}</tbody></table></div> : <p className="muted">No device activity yet</p>}
       </> : <p>Loading visitor history…</p>}</aside></div>, document.body)}
     {selectedActivity && <ActivityDetail event={selectedActivity} onClose={closeActivity} />}
   </>;

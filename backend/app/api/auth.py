@@ -14,6 +14,7 @@ from backend.app.core.security import (
     verify_password,
 )
 from backend.app.utils.client_ip import resolve_client_identity
+from backend.app.utils.device_id import device_id_from_headers
 from backend.app.utils.geoip import country_for_ip
 from backend.app.utils.totp import verify_totp
 from backend.app.db.database import (
@@ -125,6 +126,7 @@ def login(payload: LoginRequest, request: Request, response: Response) -> dict:
         tunnel_hostname=identity.tunnel_hostname,
         country=country,
         source=source,
+        device_id=device_id_from_headers(request.headers),
     )
     if not success:
         failures, locked_until = record_login_failure(

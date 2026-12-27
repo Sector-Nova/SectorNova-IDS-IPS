@@ -25,6 +25,11 @@ from backend.app.core.logging import configure_logging
 from backend.app.core.network import get_lan_ip, print_startup_banner
 from backend.app.core.security import decode_access_token
 from backend.app.utils.client_ip import resolve_client_identity
+from backend.app.utils.device_id import (
+    device_cookie_header,
+    device_id_from_headers,
+    read_or_create_device_id,
+)
 from backend.app.utils.geoip import country_for_ip
 from backend.app.db.database import (
     get_user,
@@ -261,6 +266,24 @@ class AccessLoggingMiddleware:
         username, _, is_admin = _identity(headers)
         path = scope.get("path", "")
         query_string = scope.get("query_string", b"").decode("latin-1")
+        portal = (
+            "admin"
+            if path == "/admin" or path.startswith(("/admin/", "/api/admin/"))
+            else "site"
+        )
+        if portal == "site":
+            device_id, new_device_id = read_or_create_device_id(headers)
+        else:
+            device_id, new_device_id = device_id_from_headers(headers), False
+        cookie_secure = (
+            scope.get("scheme") == "https"
+            or (
+                identity.trusted_header
+                and identity.via_tunnel in {"cloudflare", "ngrok"}
+                and headers.get("x-forwarded-proto", "").split(",", 1)[0]
+                .strip().lower() == "https"
+            )
+        )
         host_addresses = {
             address
             for interface in get_interfaces()
@@ -295,6 +318,13 @@ class AccessLoggingMiddleware:
             nonlocal status_code
             if message["type"] == "http.response.start":
                 status_code = message["status"]
+                if new_device_id:
+                    response_headers = list(message.get("headers", []))
+                    response_headers.append((
+                        b"set-cookie",
+                        device_cookie_header(device_id, cookie_secure).encode("latin-1"),
+                    ))
+                    message = {**message, "headers": response_headers}
             await send(message)
 
         try:
@@ -323,11 +353,7 @@ class AccessLoggingMiddleware:
                     "user_agent": headers.get("user-agent", "")[:500],
                     "username": username,
                     "is_admin": is_admin,
-                    "portal": (
-                        "admin"
-                        if path == "/admin" or path.startswith(("/admin/", "/api/admin/"))
-                        else "site"
-                    ),
+                    "portal": portal,
                     "blocked": blocked,
                     "behind_nat": is_gateway_address(client_ip),
                     "layer": "HTTP",
@@ -335,6 +361,7 @@ class AccessLoggingMiddleware:
                     "tunnel_hostname": identity.tunnel_hostname,
                     "country": country,
                     "source": source,
+                    "device_id": device_id,
                 }
                 try:
                     analyze_access_event(event)

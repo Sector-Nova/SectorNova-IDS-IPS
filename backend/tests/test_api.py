@@ -383,6 +383,172 @@ class StarterTests(unittest.TestCase):
                                 for row in activity.json()
                             ))
 
+    def test_device_cookie_groups_ipv4_and_ipv6_and_filters_background_requests(self):
+        interfaces = [{
+            "name": "eth0",
+            "network_type": "ethernet",
+            "ipv4": ["192.168.1.1"],
+            "ipv6": [],
+            "is_up": True,
+            "addresses": [{
+                "family": "IPv4", "ip": "192.168.1.1",
+                "netmask": "255.255.255.0", "broadcast": "192.168.1.255",
+            }],
+        }]
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(settings, "database_path", Path(directory) / "test.db"), \
+                    patch.object(settings, "tunnel_mode", "direct"), \
+                    patch.object(settings, "trusted_proxies", set()), \
+                    patch("backend.app.main.get_interfaces", return_value=interfaces), \
+                    patch("backend.app.services.network_inventory.get_interfaces", return_value=interfaces), \
+                    patch("backend.app.main.start_inventory_monitor"), \
+                    patch("backend.app.main.start_connection_monitor"), \
+                    patch("backend.app.main.start_packet_monitor"), \
+                    patch("backend.app.main.start_firewall_drop_monitor"):
+                initialize_database()
+                create_admin_if_missing(
+                    "device-admin",
+                    hash_password("a-secure-device-admin-password"),
+                )
+                with connection() as conn:
+                    conn.execute(
+                        "UPDATE users SET must_change_password = 0 WHERE username = ?",
+                        ("device-admin",),
+                    )
+                token = create_access_token("device-admin", audience="admin")
+                auth = {"Authorization": f"Bearer {token}"}
+
+                with TestClient(
+                    ClientAddressOverride(app, "203.0.113.25"),
+                    raise_server_exceptions=False,
+                ) as ipv4_client:
+                    first = ipv4_client.get("/api/site/courses")
+                    self.assertEqual(first.status_code, 200)
+                    cookie = first.headers.get("set-cookie", "")
+                    self.assertIn("sectornova_device_id=", cookie)
+                    self.assertIn("Path=/", cookie)
+                    self.assertIn("HttpOnly", cookie)
+                    self.assertIn("SameSite=Lax", cookie)
+                    device_id = cookie.split(";", 1)[0].split("=", 1)[1]
+                    self.assertGreaterEqual(len(device_id), 8)
+                    followed = ipv4_client.get("/api/site/courses")
+                    self.assertEqual(followed.status_code, 200)
+                    self.assertNotIn("set-cookie", followed.headers)
+                    self.assertEqual(ipv4_client.get("/favicon.svg").status_code, 200)
+                    self.assertEqual(
+                        ipv4_client.get("/api/public-access/status").status_code,
+                        200,
+                    )
+                    self.assertEqual(
+                        ipv4_client.get("/api/site/courses").status_code,
+                        200,
+                    )
+
+                with TestClient(
+                    ClientAddressOverride(app, "2001:db8::44"),
+                    raise_server_exceptions=False,
+                ) as ipv6_client:
+                    for _ in range(2):
+                        response = ipv6_client.get(
+                            "/api/site/courses",
+                            headers={"Cookie": f"sectornova_device_id={device_id}"},
+                        )
+                        self.assertEqual(response.status_code, 200)
+
+                with TestClient(
+                    ClientAddressOverride(app, "203.0.113.25"),
+                    raise_server_exceptions=False,
+                ) as other_device:
+                    response = other_device.get(
+                        "/api/site/courses",
+                        headers={"Cookie": "sectornova_device_id=OTHER_DEVICE_1234"},
+                    )
+                    self.assertEqual(response.status_code, 200)
+
+                with TestClient(
+                    ClientAddressOverride(app, "2001:db8::99"),
+                    raise_server_exceptions=False,
+                ) as ipv6_only:
+                    response = ipv6_only.get("/api/site/courses")
+                    self.assertEqual(response.status_code, 200)
+
+                with TestClient(
+                    ClientAddressOverride(app, "127.0.0.1"),
+                    raise_server_exceptions=False,
+                ) as admin_client:
+                    listing = admin_client.get(
+                        "/api/admin/access/visitors",
+                        headers=auth,
+                    )
+                    self.assertEqual(listing.status_code, 200)
+                    rows = listing.json()
+                    device_rows = [
+                        row for row in rows if row["device_id"] == device_id
+                    ]
+                    self.assertEqual(len(device_rows), 1)
+                    device_row = device_rows[0]
+                    self.assertEqual(device_row["client_ip"], "203.0.113.25")
+                    self.assertEqual(device_row["ipv4_addresses"], ["203.0.113.25"])
+                    self.assertEqual(
+                        device_row["ipv6_addresses"],
+                        ["2001:db8::44"],
+                    )
+                    self.assertEqual(device_row["total_requests"], 5)
+                    self.assertEqual(
+                        {activity["path"] for activity in device_row["activities"]},
+                        {"/api/site/courses"},
+                    )
+                    other_row = next(
+                        row for row in rows
+                        if row["device_id"] == "OTHER_DEVICE_1234"
+                    )
+                    self.assertEqual(other_row["client_ip"], "203.0.113.25")
+                    self.assertEqual(other_row["total_requests"], 1)
+                    self.assertNotEqual(other_row["visitor_key"], device_row["visitor_key"])
+                    ipv6_only_row = next(
+                        row for row in rows
+                        if "2001:db8::99" in row["ip_addresses"]
+                    )
+                    self.assertEqual(ipv6_only_row["client_ip"], "2001:db8::99")
+                    self.assertEqual(ipv6_only_row["ipv4_addresses"], [])
+                    self.assertEqual(ipv6_only_row["ipv6_addresses"], ["2001:db8::99"])
+
+                    detail = admin_client.get(
+                        f"/api/admin/access/visitors/{device_id}",
+                        headers=auth,
+                    )
+                    self.assertEqual(detail.status_code, 200)
+                    payload = detail.json()
+                    self.assertEqual(payload["client_ip"], "203.0.113.25")
+                    self.assertEqual(payload["ipv6_addresses"], ["2001:db8::44"])
+                    self.assertEqual(len(payload["timeline"]), 5)
+                    self.assertEqual(
+                        {event["client_ip"] for event in payload["timeline"]},
+                        {"203.0.113.25", "2001:db8::44"},
+                    )
+                    self.assertEqual(
+                        admin_client.get(
+                            "/api/admin/access/visitors/203.0.113.25",
+                            headers=auth,
+                        ).status_code,
+                        200,
+                    )
+                    self.assertEqual(
+                        admin_client.get(
+                            "/api/admin/access/visitors/2001:db8::44",
+                            headers=auth,
+                        ).status_code,
+                        200,
+                    )
+
+                with connection() as conn:
+                    filtered_count = conn.execute(
+                        "SELECT COUNT(*) FROM visitor_events "
+                        "WHERE layer = 'HTTP' AND path IN "
+                        "('/api/public-access/status', '/favicon.svg')"
+                    ).fetchone()[0]
+                self.assertGreaterEqual(filtered_count, 2)
+
     def test_cloudflare_tunnel_records_real_ip_and_hides_public_admin(self):
         interfaces = [{
             "name": "eth0",

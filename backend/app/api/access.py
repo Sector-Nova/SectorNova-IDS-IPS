@@ -35,8 +35,12 @@ class WhitelistRequest(BaseModel):
 ACADEMY_HTTP_FILTER = (
     "layer = 'HTTP' AND portal = 'site' AND source != 'tunnel-internal' "
     "AND method != '' AND path != '' "
-    "AND path NOT IN ('/api/health', '/api/whoami-debug', '/openapi.json', '/docs', '/redoc') "
-    "AND path NOT LIKE '/docs/%'"
+    "AND path NOT IN ("
+    "'/api/health', '/api/whoami-debug', '/openapi.json', '/docs', '/redoc', "
+    "'/api/public-access/status', '/favicon.svg'"
+    ") "
+    "AND path NOT LIKE '/docs/%' "
+    "AND path NOT LIKE '/assets/%'"
 )
 
 
@@ -66,6 +70,8 @@ def _event_select_extras(conn) -> str:
         extras.append("NULL AS src_port")
     if "protocol" not in columns:
         extras.append("'' AS protocol")
+    if "device_id" not in columns:
+        extras.append("'' AS device_id")
     return f", {', '.join(extras)}" if extras else ""
 
 
@@ -93,6 +99,7 @@ def _activity_from_event(event: dict) -> dict:
         "details": event.get("details") or "",
         "blocked": int(bool(event.get("blocked"))),
         "username": event.get("username"),
+        "device_id": event.get("device_id") or "",
     }
 
 
@@ -104,7 +111,23 @@ def _visitor_rows() -> list[dict]:
             f"WHERE {ACADEMY_HTTP_FILTER} "
             "ORDER BY timestamp DESC, id DESC"
         ).fetchall()
-        academy_ips = _unique_values(row["client_ip"] for row in events)
+        grouped: dict[str, list[dict]] = {}
+        ignored_ips: dict[str, bool] = {}
+        for row in events:
+            event = dict(row)
+            address = event["client_ip"]
+            if address not in ignored_ips:
+                ignored_ips[address] = should_ignore_visitor_ip(address)
+            if ignored_ips[address]:
+                continue
+            device_id = (event.get("device_id") or "").strip()
+            key = f"device:{device_id}" if device_id else f"ip:{address}"
+            grouped.setdefault(key, []).append(event)
+        academy_ips = _unique_values(
+            event["client_ip"]
+            for group_events in grouped.values()
+            for event in group_events
+        )
         connection_stats: dict[str, dict] = {}
         if academy_ips:
             placeholders = ",".join("?" for _ in academy_ips)
@@ -132,41 +155,68 @@ def _visitor_rows() -> list[dict]:
             ).fetchall()
         }
     failures_by_ip = {row["client_ip"]: row["failures"] for row in login_rows}
-    events_by_ip: dict[str, list[dict]] = {}
-    for row in events:
-        events_by_ip.setdefault(row["client_ip"], []).append(dict(row))
     result = []
-    for ip, ip_events in events_by_ip.items():
-        if should_ignore_visitor_ip(ip):
-            continue
-        latest = ip_events[0]
-        extra = connection_stats.get(ip, {})
+    for group_events in grouped.values():
+        latest = group_events[0]
+        addresses = _unique_values(event["client_ip"] for event in group_events)
+        ipv4_addresses = [address for address in addresses if ":" not in address]
+        ipv6_addresses = [address for address in addresses if ":" in address]
+        main_ip = ipv4_addresses[0] if ipv4_addresses else ipv6_addresses[0]
+        device_id = (latest.get("device_id") or "").strip()
         ports = sorted({
             int(value)
-            for value in (extra.get("ports_touched") or "").split(",")
+            for address in addresses
+            for value in (
+                (connection_stats.get(address) or {}).get("ports_touched") or ""
+            ).split(",")
             if value
         })
+        packets = sum(
+            int((connection_stats.get(address) or {}).get("packets") or 0)
+            for address in addresses
+        )
+        tcp_connections = sum(
+            int((connection_stats.get(address) or {}).get("tcp_connections") or 0)
+            for address in addresses
+        )
+        failed_logins = sum(
+            int(failures_by_ip.get(address, 0)) for address in addresses
+        )
+        blocked = (
+            any(bool(event.get("blocked")) for event in group_events)
+            or any(address in blocked_ips for address in addresses)
+        )
+        suspicious = any(address in suspicious_ips for address in addresses)
         item = {
-            "client_ip": ip,
-            "first_seen": min(event["timestamp"] for event in ip_events),
-            "last_seen": max(event["timestamp"] for event in ip_events),
-            "total_requests": len(ip_events),
-            "packets": int(extra.get("packets") or 0),
-            "tcp_connections": int(extra.get("tcp_connections") or 0),
+            "client_ip": main_ip,
+            "device_id": device_id,
+            "visitor_key": device_id or main_ip,
+            "ip_addresses": [main_ip] + [
+                address for address in addresses if address != main_ip
+            ],
+            "ipv4_addresses": ipv4_addresses,
+            "ipv6_addresses": ipv6_addresses,
+            "first_seen": min(event["timestamp"] for event in group_events),
+            "last_seen": max(event["timestamp"] for event in group_events),
+            "total_requests": len(group_events),
+            "packets": packets,
+            "tcp_connections": tcp_connections,
             "ports_touched": ports,
             "user_agents": _unique_values(
-                event.get("user_agent") for event in ip_events
+                event.get("user_agent") for event in group_events
             ),
             "interfaces_seen_on": _unique_values(
-                event.get("interface_name") for event in ip_events
+                event.get("interface_name") for event in group_events
             ),
             "layers_seen": ["HTTP"],
             "network_type": latest.get("network_type") or "unknown",
-            "ip_version": latest.get("ip_version") or (
-                6 if ":" in ip else 4 if "." in ip else None
+            "ip_version": 4 if ipv4_addresses else (
+                6 if ipv6_addresses else latest.get("ip_version")
             ),
-            "blocked": int(any(bool(event.get("blocked")) for event in ip_events)),
-            "behind_nat": int(any(bool(event.get("behind_nat")) for event in ip_events)),
+            "blocked": int(blocked),
+            "behind_nat": int(any(
+                bool(event.get("behind_nat")) for event in group_events
+            )),
             "last_peer_ip": latest.get("peer_ip") or "",
             "last_dest_port": latest.get("dest_port"),
             "last_dest_ip": latest.get("dest_ip") or "",
@@ -175,12 +225,12 @@ def _visitor_rows() -> list[dict]:
             "tunnel_hostname": latest.get("tunnel_hostname") or "",
             "country": latest.get("country"),
             "source": latest.get("source") or "visitor",
-            "failed_logins": failures_by_ip.get(ip, 0),
-            "activities": [_activity_from_event(event) for event in ip_events],
+            "failed_logins": failed_logins,
+            "activities": [_activity_from_event(event) for event in group_events],
         }
         item["status"] = (
-            "blocked" if item["blocked"] or ip in blocked_ips
-            else "suspicious" if ip in suspicious_ips
+            "blocked" if item["blocked"] or blocked
+            else "suspicious" if suspicious
             else "allowed"
         )
         item["risk_score"] = min(
@@ -195,9 +245,10 @@ def _visitor_rows() -> list[dict]:
             if item["behind_nat"]
             else ""
         )
-        item["reverse_dns"] = resolve_cached(ip)
-        item["source_mac"] = resolve_mac_cached(ip)
+        item["reverse_dns"] = resolve_cached(main_ip)
+        item["source_mac"] = resolve_mac_cached(main_ip)
         result.append(item)
+    result.sort(key=lambda item: item["last_seen"], reverse=True)
     return result
 
 
@@ -247,23 +298,70 @@ def _visitor_event_port_columns(conn) -> tuple[str, str]:
     return source, protocol
 
 
+def _find_visitor(identifier: str) -> dict | None:
+    rows = _visitor_rows()
+    for visitor in rows:
+        if identifier and (
+            visitor.get("visitor_key") == identifier
+            or (
+                visitor.get("device_id")
+                and visitor["device_id"] == identifier
+            )
+        ):
+            return visitor
+    for visitor in rows:
+        if (
+            visitor["client_ip"] == identifier
+            or identifier in visitor.get("ip_addresses", [])
+        ):
+            return visitor
+    return None
+
+
+def _visitor_timeline_events(conn, visitor: dict):
+    select_extra = _event_select_extras(conn)
+    columns = {
+        row["name"] for row in conn.execute("PRAGMA table_info(visitor_events)")
+    }
+    addresses = visitor.get("ip_addresses") or [visitor["client_ip"]]
+    placeholders = ",".join("?" for _ in addresses)
+    device_id = visitor.get("device_id") or ""
+    if device_id and "device_id" in columns:
+        return conn.execute(
+            f"SELECT *{select_extra} FROM visitor_events "
+            f"WHERE device_id = ? AND client_ip IN ({placeholders}) "
+            f"AND {ACADEMY_HTTP_FILTER} "
+            "ORDER BY timestamp DESC, id DESC LIMIT 1000",
+            (device_id, *addresses),
+        ).fetchall()
+    device_clause = (
+        "AND (device_id IS NULL OR device_id = '') "
+        if "device_id" in columns
+        else ""
+    )
+    return conn.execute(
+        f"SELECT *{select_extra} FROM visitor_events "
+        f"WHERE client_ip IN ({placeholders}) {device_clause}"
+        f"AND {ACADEMY_HTTP_FILTER} "
+        "ORDER BY timestamp DESC, id DESC LIMIT 1000",
+        tuple(addresses),
+    ).fetchall()
+
+
 @router.get("/visitors/{ip}")
 def visitor_detail(ip: str) -> dict:
-    ip = unquote(ip)
-    visitor = next((row for row in _visitor_rows() if row["client_ip"] == ip), None)
+    identifier = unquote(ip)
+    visitor = _find_visitor(identifier)
     if not visitor:
         raise HTTPException(status_code=404, detail="Visitor not found")
+    addresses = visitor.get("ip_addresses") or [visitor["client_ip"]]
+    placeholders = ",".join("?" for _ in addresses)
     with connection() as conn:
-        select_extra = _event_select_extras(conn)
-        events = conn.execute(
-            f"SELECT *{select_extra} FROM visitor_events "
-            f"WHERE client_ip = ? AND {ACADEMY_HTTP_FILTER} "
-            "ORDER BY timestamp DESC, id DESC LIMIT 1000",
-            (ip,),
-        ).fetchall()
+        events = _visitor_timeline_events(conn, visitor)
         alerts = conn.execute(
-            "SELECT * FROM alerts WHERE client_ip = ? ORDER BY timestamp DESC LIMIT 100",
-            (ip,),
+            "SELECT * FROM alerts WHERE client_ip IN "
+            f"({placeholders}) ORDER BY timestamp DESC LIMIT 100",
+            tuple(addresses),
         ).fetchall()
     visitor["timeline"] = [dict(row) for row in events]
     visitor["urls"] = _unique_values(row["path"] for row in visitor["timeline"])

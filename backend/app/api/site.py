@@ -17,6 +17,7 @@ from backend.app.core.security import (
 from backend.app.db.database import add_user, connection, get_user
 from backend.app.services.access_analyzer import record_login_attempt
 from backend.app.utils.client_ip import resolve_client_identity
+from backend.app.utils.device_id import device_id_from_headers
 from backend.app.utils.geoip import country_for_ip
 
 router = APIRouter(prefix="/api/site", tags=["academy"])
@@ -92,6 +93,7 @@ def login(payload: SiteLoginRequest, request: Request, response: Response) -> di
         tunnel_hostname=identity.tunnel_hostname,
         country=country,
         source=source,
+        device_id=device_id_from_headers(request.headers),
     )
     if not success:
         raise HTTPException(status_code=401, detail="Invalid username or password")

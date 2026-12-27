@@ -137,6 +137,7 @@ def record_login_attempt(
     tunnel_hostname: str = "",
     country: str | None = None,
     source: str = "visitor",
+    device_id: str = "",
 ) -> None:
     if source != "tunnel-internal" and should_ignore_visitor_ip(client_ip):
         return
@@ -144,6 +145,7 @@ def record_login_attempt(
         username, client_ip, user_agent, success, portal, peer_ip,
         interface_name, network_type, ip_version, via_tunnel=via_tunnel,
         tunnel_hostname=tunnel_hostname, country=country, source=source,
+        device_id=device_id,
     )
     if success:
         return
