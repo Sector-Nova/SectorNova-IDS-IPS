@@ -32,60 +32,95 @@ class WhitelistRequest(BaseModel):
     reason: str = Field(default="Added from Access Monitor", max_length=250)
 
 
+ACADEMY_HTTP_FILTER = (
+    "layer = 'HTTP' AND portal = 'site' AND source != 'tunnel-internal' "
+    "AND method != '' AND path != '' "
+    "AND path NOT IN ('/api/health', '/api/whoami-debug', '/openapi.json', '/docs', '/redoc') "
+    "AND path NOT LIKE '/docs/%'"
+)
+
+
+def _unique_values(values) -> list:
+    result = []
+    seen = set()
+    for value in values:
+        if value is None:
+            continue
+        if isinstance(value, str):
+            value = value.strip()
+            if not value:
+                continue
+        if value in seen:
+            continue
+        seen.add(value)
+        result.append(value)
+    return result
+
+
+def _event_select_extras(conn) -> str:
+    columns = {
+        row["name"] for row in conn.execute("PRAGMA table_info(visitor_events)")
+    }
+    extras = []
+    if "src_port" not in columns:
+        extras.append("NULL AS src_port")
+    if "protocol" not in columns:
+        extras.append("'' AS protocol")
+    return f", {', '.join(extras)}" if extras else ""
+
+
+def _activity_from_event(event: dict) -> dict:
+    return {
+        "id": event.get("id"),
+        "timestamp": event.get("timestamp"),
+        "path": event.get("path") or "",
+        "method": event.get("method") or "",
+        "status_code": event.get("status_code"),
+        "user_agent": event.get("user_agent") or "",
+        "via_tunnel": event.get("via_tunnel") or "direct",
+        "tunnel_hostname": event.get("tunnel_hostname") or "",
+        "country": event.get("country"),
+        "peer_ip": event.get("peer_ip") or "",
+        "client_ip": event.get("client_ip") or "",
+        "dest_ip": event.get("dest_ip") or "",
+        "dest_port": event.get("dest_port"),
+        "src_port": event.get("src_port"),
+        "protocol": event.get("protocol") or "",
+        "interface_name": event.get("interface_name") or "",
+        "network_type": event.get("network_type") or "unknown",
+        "ip_version": event.get("ip_version"),
+        "layer": event.get("layer") or "HTTP",
+        "details": event.get("details") or "",
+        "blocked": int(bool(event.get("blocked"))),
+        "username": event.get("username"),
+    }
+
+
 def _visitor_rows() -> list[dict]:
     with connection() as conn:
-        rows = conn.execute(
-            """
-            SELECT client_ip,
-                   MIN(timestamp) AS first_seen,
-                   MAX(timestamp) AS last_seen,
-                   SUM(CASE WHEN layer = 'HTTP' AND method != '' THEN 1 ELSE 0 END) AS total_requests,
-                   SUM(CASE WHEN layer IN ('PACKET', 'FIREWALL-DROP') THEN 1 ELSE 0 END) AS packets,
-                   SUM(CASE WHEN layer = 'TCP' THEN 1 ELSE 0 END) AS tcp_connections,
-                   GROUP_CONCAT(DISTINCT NULLIF(dest_port, 0)) AS ports_touched,
-                   GROUP_CONCAT(DISTINCT NULLIF(user_agent, '')) AS user_agents,
-                   GROUP_CONCAT(DISTINCT NULLIF(interface_name, '')) AS interfaces_seen_on,
-                   GROUP_CONCAT(DISTINCT layer) AS layers_seen,
-                   (SELECT network_type FROM visitor_events recent
-                    WHERE recent.client_ip = visitor_events.client_ip
-                    ORDER BY timestamp DESC, id DESC LIMIT 1) AS network_type,
-                   (SELECT ip_version FROM visitor_events recent
-                    WHERE recent.client_ip = visitor_events.client_ip
-                    ORDER BY timestamp DESC, id DESC LIMIT 1) AS ip_version,
-                   MAX(blocked) AS blocked,
-                   MAX(behind_nat) AS behind_nat,
-                   (SELECT peer_ip FROM visitor_events recent
-                    WHERE recent.client_ip = visitor_events.client_ip
-                    ORDER BY timestamp DESC, id DESC LIMIT 1) AS last_peer_ip,
-                   (SELECT dest_port FROM visitor_events recent
-                    WHERE recent.client_ip = visitor_events.client_ip
-                    ORDER BY timestamp DESC, id DESC LIMIT 1) AS last_dest_port,
-                   (SELECT dest_ip FROM visitor_events recent
-                    WHERE recent.client_ip = visitor_events.client_ip
-                    ORDER BY timestamp DESC, id DESC LIMIT 1) AS last_dest_ip,
-                   (SELECT layer FROM visitor_events recent
-                    WHERE recent.client_ip = visitor_events.client_ip
-                    ORDER BY timestamp DESC, id DESC LIMIT 1) AS last_layer
-                   ,(SELECT via_tunnel FROM visitor_events recent
-                    WHERE recent.client_ip = visitor_events.client_ip
-                    ORDER BY timestamp DESC, id DESC LIMIT 1) AS via_tunnel
-                   ,(SELECT tunnel_hostname FROM visitor_events recent
-                    WHERE recent.client_ip = visitor_events.client_ip
-                    ORDER BY timestamp DESC, id DESC LIMIT 1) AS tunnel_hostname
-                   ,(SELECT country FROM visitor_events recent
-                    WHERE recent.client_ip = visitor_events.client_ip
-                    ORDER BY timestamp DESC, id DESC LIMIT 1) AS country
-                   ,(SELECT source FROM visitor_events recent
-                    WHERE recent.client_ip = visitor_events.client_ip
-                    ORDER BY timestamp DESC, id DESC LIMIT 1) AS source
-            FROM visitor_events
-            WHERE source != 'tunnel-internal'
-            GROUP BY client_ip ORDER BY last_seen DESC
-            """
+        select_extra = _event_select_extras(conn)
+        events = conn.execute(
+            f"SELECT *{select_extra} FROM visitor_events "
+            f"WHERE {ACADEMY_HTTP_FILTER} "
+            "ORDER BY timestamp DESC, id DESC"
         ).fetchall()
+        academy_ips = _unique_values(row["client_ip"] for row in events)
+        connection_stats: dict[str, dict] = {}
+        if academy_ips:
+            placeholders = ",".join("?" for _ in academy_ips)
+            for row in conn.execute(
+                "SELECT client_ip, "
+                "SUM(CASE WHEN layer IN ('PACKET', 'FIREWALL-DROP') THEN 1 ELSE 0 END) AS packets, "
+                "SUM(CASE WHEN layer = 'TCP' THEN 1 ELSE 0 END) AS tcp_connections, "
+                "GROUP_CONCAT(DISTINCT NULLIF(dest_port, 0)) AS ports_touched "
+                "FROM visitor_events WHERE client_ip IN "
+                f"({placeholders}) GROUP BY client_ip",
+                tuple(academy_ips),
+            ):
+                connection_stats[row["client_ip"]] = dict(row)
         login_rows = conn.execute(
             "SELECT client_ip, COUNT(*) AS failures FROM login_attempts "
-            "WHERE success = 0 GROUP BY client_ip"
+            "WHERE success = 0 AND portal = 'site' GROUP BY client_ip"
         ).fetchall()
         blocked_ips = {
             row["ip"] for row in conn.execute("SELECT ip FROM blocked_ips").fetchall()
@@ -97,25 +132,52 @@ def _visitor_rows() -> list[dict]:
             ).fetchall()
         }
     failures_by_ip = {row["client_ip"]: row["failures"] for row in login_rows}
+    events_by_ip: dict[str, list[dict]] = {}
+    for row in events:
+        events_by_ip.setdefault(row["client_ip"], []).append(dict(row))
     result = []
-    for row in rows:
-        item = dict(row)
-        ip = item["client_ip"]
+    for ip, ip_events in events_by_ip.items():
         if should_ignore_visitor_ip(ip):
             continue
-        item["failed_logins"] = failures_by_ip.get(ip, 0)
-        item["ports_touched"] = [
-            int(value) for value in (item["ports_touched"] or "").split(",") if value
-        ]
-        item["user_agents"] = [
-            value for value in (item["user_agents"] or "").split(",") if value
-        ]
-        item["interfaces_seen_on"] = [
-            value for value in (item["interfaces_seen_on"] or "").split(",") if value
-        ]
-        item["layers_seen"] = [
-            value for value in (item["layers_seen"] or "").split(",") if value
-        ]
+        latest = ip_events[0]
+        extra = connection_stats.get(ip, {})
+        ports = sorted({
+            int(value)
+            for value in (extra.get("ports_touched") or "").split(",")
+            if value
+        })
+        item = {
+            "client_ip": ip,
+            "first_seen": min(event["timestamp"] for event in ip_events),
+            "last_seen": max(event["timestamp"] for event in ip_events),
+            "total_requests": len(ip_events),
+            "packets": int(extra.get("packets") or 0),
+            "tcp_connections": int(extra.get("tcp_connections") or 0),
+            "ports_touched": ports,
+            "user_agents": _unique_values(
+                event.get("user_agent") for event in ip_events
+            ),
+            "interfaces_seen_on": _unique_values(
+                event.get("interface_name") for event in ip_events
+            ),
+            "layers_seen": ["HTTP"],
+            "network_type": latest.get("network_type") or "unknown",
+            "ip_version": latest.get("ip_version") or (
+                6 if ":" in ip else 4 if "." in ip else None
+            ),
+            "blocked": int(any(bool(event.get("blocked")) for event in ip_events)),
+            "behind_nat": int(any(bool(event.get("behind_nat")) for event in ip_events)),
+            "last_peer_ip": latest.get("peer_ip") or "",
+            "last_dest_port": latest.get("dest_port"),
+            "last_dest_ip": latest.get("dest_ip") or "",
+            "last_layer": latest.get("layer") or "HTTP",
+            "via_tunnel": latest.get("via_tunnel") or "direct",
+            "tunnel_hostname": latest.get("tunnel_hostname") or "",
+            "country": latest.get("country"),
+            "source": latest.get("source") or "visitor",
+            "failed_logins": failures_by_ip.get(ip, 0),
+            "activities": [_activity_from_event(event) for event in ip_events],
+        }
         item["status"] = (
             "blocked" if item["blocked"] or ip in blocked_ips
             else "suspicious" if ip in suspicious_ips
@@ -127,9 +189,6 @@ def _visitor_rows() -> list[dict]:
             + max(0, item["total_requests"] - 20)
             + item["packets"] * 2
             + item["tcp_connections"],
-        )
-        item["ip_version"] = item["ip_version"] or (
-            6 if ":" in ip else 4 if "." in ip else None
         )
         item["unknown_source_note"] = (
             "Real device IP hidden by NAT. Use Bridged/Host-Only or a routed network."
@@ -195,18 +254,11 @@ def visitor_detail(ip: str) -> dict:
     if not visitor:
         raise HTTPException(status_code=404, detail="Visitor not found")
     with connection() as conn:
-        columns = {
-            row["name"] for row in conn.execute("PRAGMA table_info(visitor_events)")
-        }
-        extras = []
-        if "src_port" not in columns:
-            extras.append("NULL AS src_port")
-        if "protocol" not in columns:
-            extras.append("'' AS protocol")
-        select_extra = f", {', '.join(extras)}" if extras else ""
+        select_extra = _event_select_extras(conn)
         events = conn.execute(
             f"SELECT *{select_extra} FROM visitor_events "
-            "WHERE client_ip = ? ORDER BY timestamp DESC LIMIT 1000",
+            f"WHERE client_ip = ? AND {ACADEMY_HTTP_FILTER} "
+            "ORDER BY timestamp DESC, id DESC LIMIT 1000",
             (ip,),
         ).fetchall()
         alerts = conn.execute(
@@ -214,6 +266,11 @@ def visitor_detail(ip: str) -> dict:
             (ip,),
         ).fetchall()
     visitor["timeline"] = [dict(row) for row in events]
+    visitor["urls"] = _unique_values(row["path"] for row in visitor["timeline"])
+    visitor["methods"] = _unique_values(row["method"] for row in visitor["timeline"])
+    visitor["status_codes"] = _unique_values(
+        row["status_code"] for row in visitor["timeline"]
+    )
     visitor["alerts"] = []
     for row in alerts:
         alert = dict(row)
@@ -313,6 +370,12 @@ def reachability_diagnostics() -> dict:
 @router.get("/network-activity")
 def network_activity(limit: int = Query(default=100, ge=1, le=500)) -> list[dict]:
     with connection() as conn:
+        academy_ips = {
+            row["client_ip"]
+            for row in conn.execute(
+                f"SELECT DISTINCT client_ip FROM visitor_events WHERE {ACADEMY_HTTP_FILTER}"
+            ).fetchall()
+        }
         source_port_column, protocol_column = _visitor_event_port_columns(conn)
         rows = conn.execute(
             "SELECT id, timestamp, peer_ip, client_ip, dest_ip, dest_port, "
@@ -325,7 +388,8 @@ def network_activity(limit: int = Query(default=100, ge=1, le=500)) -> list[dict
         ).fetchall()
     return [
         dict(row) for row in rows
-        if not should_ignore_visitor_ip(row["client_ip"])
+        if row["client_ip"] in academy_ips
+        and not should_ignore_visitor_ip(row["client_ip"])
     ]
 
 
@@ -381,18 +445,41 @@ def stats() -> dict:
 
 @router.get("/stats-by-network")
 def stats_by_network() -> dict:
+    by_network: dict[str, int] = {}
+    by_interface: dict[str, int] = {}
     with connection() as conn:
-        networks = conn.execute(
-            "SELECT network_type, COUNT(DISTINCT client_ip) AS visitors "
-            "FROM visitor_events GROUP BY network_type ORDER BY visitors DESC"
+        network_rows = conn.execute(
+            f"SELECT DISTINCT client_ip, network_type FROM visitor_events "
+            f"WHERE {ACADEMY_HTTP_FILTER}"
         ).fetchall()
-        interfaces = conn.execute(
-            "SELECT interface_name, COUNT(*) AS requests FROM visitor_events "
-            "WHERE layer = 'HTTP' GROUP BY interface_name ORDER BY requests DESC"
+        interface_rows = conn.execute(
+            f"SELECT client_ip, interface_name, COUNT(*) AS requests "
+            f"FROM visitor_events WHERE {ACADEMY_HTTP_FILTER} "
+            "GROUP BY client_ip, interface_name"
         ).fetchall()
+    for row in network_rows:
+        if should_ignore_visitor_ip(row["client_ip"]):
+            continue
+        key = row["network_type"]
+        by_network[key] = by_network.get(key, 0) + 1
+    for row in interface_rows:
+        if should_ignore_visitor_ip(row["client_ip"]):
+            continue
+        key = row["interface_name"]
+        by_interface[key] = by_interface.get(key, 0) + int(row["requests"])
     return {
-        "visitors_by_network": [dict(row) for row in networks],
-        "requests_by_interface": [dict(row) for row in interfaces],
+        "visitors_by_network": [
+            {"network_type": key, "visitors": count}
+            for key, count in sorted(
+                by_network.items(), key=lambda item: item[1], reverse=True
+            )
+        ],
+        "requests_by_interface": [
+            {"interface_name": key, "requests": count}
+            for key, count in sorted(
+                by_interface.items(), key=lambda item: item[1], reverse=True
+            )
+        ],
     }
 
 

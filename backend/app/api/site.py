@@ -6,7 +6,6 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, field_validator
 
 from backend.app.core.config import settings
-from backend.app.core.network import resolve_client_ip
 from backend.app.services.network_inventory import describe_connection
 from backend.app.core.security import (
     create_access_token,
@@ -17,6 +16,8 @@ from backend.app.core.security import (
 )
 from backend.app.db.database import add_user, connection, get_user
 from backend.app.services.access_analyzer import record_login_attempt
+from backend.app.utils.client_ip import resolve_client_identity
+from backend.app.utils.geoip import country_for_ip
 
 router = APIRouter(prefix="/api/site", tags=["academy"])
 bearer = HTTPBearer(auto_error=False)
@@ -56,13 +57,27 @@ def register(payload: RegisterRequest) -> dict:
 @router.post("/auth/login")
 def login(payload: SiteLoginRequest, request: Request, response: Response) -> dict:
     peer_ip = request.client.host if request.client else "unknown"
-    client_ip = resolve_client_ip(
+    identity = resolve_client_identity(
         peer_ip,
         dict(request.headers),
         settings.trusted_proxies,
+        settings.tunnel_mode,
     )
+    client_ip = identity.client_ip
     server = request.scope.get("server")
     metadata = describe_connection(client_ip, server[0]) if server else {}
+    if identity.via_tunnel in {"cloudflare", "ngrok"}:
+        metadata["network_type"] = "tunnel-public"
+    elif identity.via_tunnel == "tailscale":
+        metadata["network_type"] = "vpn"
+    source = (
+        "tunnel-internal"
+        if identity.peer_ip in {"127.0.0.1", "::1"}
+        and not identity.trusted_header
+        and settings.tunnel_mode in {"cloudflare", "ngrok"}
+        else "visitor"
+    )
+    country = country_for_ip(client_ip)
     user = get_user(payload.username)
     password_hash = user["password_hash"] if user else DUMMY_PASSWORD_HASH
     password_matches = verify_password(payload.password, password_hash)
@@ -73,6 +88,10 @@ def login(payload: SiteLoginRequest, request: Request, response: Response) -> di
         interface_name=metadata.get("interface_name", ""),
         network_type=metadata.get("network_type", "unknown"),
         ip_version=metadata.get("ip_version"),
+        via_tunnel=identity.via_tunnel,
+        tunnel_hostname=identity.tunnel_hostname,
+        country=country,
+        source=source,
     )
     if not success:
         raise HTTPException(status_code=401, detail="Invalid username or password")

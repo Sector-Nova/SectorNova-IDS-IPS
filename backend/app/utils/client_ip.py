@@ -48,18 +48,25 @@ def _header_ip(value: str) -> str | None:
 def _mode_headers(mode: str) -> tuple[str, ...]:
     if mode in {"direct", "tailscale"}:
         return ()
-    configured = os.getenv("CLIENT_IP_HEADER", "").strip()
-    if configured:
-        return tuple(
-            header.strip().lower()
-            for header in configured.split(",")
-            if header.strip()
-        )
+    configured = [
+        header.strip().lower()
+        for header in os.getenv("CLIENT_IP_HEADER", "").split(",")
+        if header.strip()
+    ]
     if mode == "cloudflare":
-        return ("cf-connecting-ip", "x-forwarded-for")
+        # Cloudflare Tunnel injects CF-Connecting-IP; only trust it in
+        # Cloudflare mode (and only from a trusted proxy peer below).
+        headers = ["cf-connecting-ip"]
+        headers.extend(
+            header for header in configured
+            if header in {"x-forwarded-for", "x-real-ip"}
+        )
+        if "x-forwarded-for" not in headers:
+            headers.append("x-forwarded-for")
+        return tuple(headers)
     if mode == "ngrok":
         return ("x-forwarded-for",)
-    return ()
+    return tuple(configured)
 
 
 def resolve_client_identity(
@@ -82,6 +89,8 @@ def resolve_client_identity(
     client_ip = None
     used_header = ""
     for header in _mode_headers(mode):
+        if header == "cf-connecting-ip" and mode != "cloudflare":
+            continue
         value = normalized_headers.get(header, "")
         candidates = value.split(",") if header == "x-forwarded-for" else [value]
         for candidate in candidates:
