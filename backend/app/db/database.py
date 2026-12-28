@@ -106,6 +106,27 @@ def initialize_database() -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_access_logs_ip_time
                 ON access_logs(client_ip, timestamp);
+            CREATE TABLE IF NOT EXISTS request_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                request_id TEXT NOT NULL UNIQUE,
+                timestamp_utc TEXT NOT NULL,
+                client_ip TEXT NOT NULL,
+                method TEXT NOT NULL,
+                path TEXT NOT NULL,
+                query_string TEXT NOT NULL DEFAULT '',
+                request_body TEXT NOT NULL DEFAULT '',
+                body_truncated INTEGER NOT NULL DEFAULT 0,
+                status_code INTEGER NOT NULL,
+                response_time_ms REAL NOT NULL,
+                user_agent TEXT NOT NULL DEFAULT '',
+                cf_ray TEXT NOT NULL DEFAULT '',
+                login_result TEXT NOT NULL DEFAULT '',
+                attempted_username TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_request_logs_client_time
+                ON request_logs(client_ip, timestamp_utc);
+            CREATE INDEX IF NOT EXISTS idx_request_logs_time
+                ON request_logs(timestamp_utc);
             CREATE INDEX IF NOT EXISTS idx_login_attempts_ip_time
                 ON login_attempts(client_ip, timestamp);
             CREATE TABLE IF NOT EXISTS alerts (
@@ -548,6 +569,33 @@ def record_access_log(event: dict) -> int:
                 event.get("tunnel_hostname", ""), event.get("country"),
                 event.get("source", "visitor"),
                 event.get("device_id", ""),
+            ),
+        )
+        return int(cursor.lastrowid)
+
+
+def record_request_log(record: dict) -> int:
+    with connection() as conn:
+        cursor = conn.execute(
+            "INSERT INTO request_logs (request_id, timestamp_utc, client_ip, "
+            "method, path, query_string, request_body, body_truncated, "
+            "status_code, response_time_ms, user_agent, cf_ray, login_result, "
+            "attempted_username) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                record["request_id"],
+                record["timestamp_utc"],
+                record["client_ip"],
+                record["method"],
+                record["path"],
+                record.get("query_string", ""),
+                record.get("request_body", ""),
+                int(record.get("body_truncated", 0)),
+                int(record["status_code"]),
+                float(record["response_time_ms"]),
+                record.get("user_agent", ""),
+                record.get("cf_ray", ""),
+                record.get("login_result", ""),
+                record.get("attempted_username", ""),
             ),
         )
         return int(cursor.lastrowid)

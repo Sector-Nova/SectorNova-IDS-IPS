@@ -56,6 +56,7 @@ from backend.app.services.network_inventory import (
     stop_inventory_monitor,
 )
 from backend.app.services.packet_monitor import start_packet_monitor, stop_packet_monitor
+from backend.app.services.request_logging import RequestLoggingMiddleware
 from backend.app.services.tunnel_manager import note_tunnel_hostname
 
 logger = logging.getLogger(__name__)
@@ -383,6 +384,7 @@ app.add_middleware(
 )
 app.add_middleware(RequestPolicyMiddleware)
 app.add_middleware(AccessLoggingMiddleware)
+app.add_middleware(RequestLoggingMiddleware)
 
 
 app.include_router(site.router)

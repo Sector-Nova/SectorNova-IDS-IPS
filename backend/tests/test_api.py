@@ -1212,6 +1212,165 @@ class StarterTests(unittest.TestCase):
                     self.assertEqual(responses[4].status_code, 429)
                     self.assertEqual(responses[4].headers.get("retry-after"), "900")
 
+    def test_request_logging_masks_secrets_and_tracks_login(self):
+        interfaces = [{
+            "name": "eth0",
+            "network_type": "ethernet",
+            "ipv4": ["192.168.1.1"],
+            "ipv6": [],
+            "is_up": True,
+            "addresses": [{
+                "family": "IPv4", "ip": "192.168.1.1",
+                "netmask": "255.255.255.0", "broadcast": "192.168.1.255",
+            }],
+        }]
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(settings, "database_path", Path(directory) / "test.db"), \
+                    patch.object(settings, "tunnel_mode", "cloudflare"), \
+                    patch.object(settings, "trusted_proxies", {"127.0.0.1/32", "::1/128"}), \
+                    patch.object(settings, "admin_totp_secret", ""), \
+                    patch("backend.app.main.get_interfaces", return_value=interfaces), \
+                    patch("backend.app.services.network_inventory.get_interfaces", return_value=interfaces), \
+                    patch("backend.app.main.start_inventory_monitor"), \
+                    patch("backend.app.main.start_connection_monitor"), \
+                    patch("backend.app.main.start_packet_monitor"), \
+                    patch("backend.app.main.start_firewall_drop_monitor"):
+                initialize_database()
+                create_admin_if_missing(
+                    "log-admin",
+                    hash_password("a-secure-log-admin-password"),
+                )
+                with connection() as conn:
+                    conn.execute(
+                        "UPDATE users SET must_change_password = 0 WHERE username = ?",
+                        ("log-admin",),
+                    )
+
+                with TestClient(
+                    ClientAddressOverride(app, "127.0.0.1"),
+                    raise_server_exceptions=False,
+                    base_url="https://current-link.trycloudflare.com",
+                ) as tunnel_client:
+                    response = tunnel_client.post(
+                        "/api/site/auth/login?token=query-secret&safe=1",
+                        headers={
+                            "CF-Connecting-IP": "203.0.113.50",
+                            "CF-Ray": "ray-12345",
+                            "User-Agent": "AttackTest/1.0",
+                            "Cookie": "admin_access_token=cookie-secret",
+                        },
+                        json={
+                            "username": "neo",
+                            "password": "SuperSecretPassword!",
+                            "totp_code": "123456",
+                        },
+                    )
+                    self.assertEqual(response.status_code, 401)
+
+                    success = tunnel_client.post(
+                        "/api/admin/auth/login",
+                        headers={
+                            "CF-Ray": "ray-12346",
+                            "User-Agent": "AttackTest/1.0",
+                        },
+                        json={
+                            "username": "log-admin",
+                            "password": "a-secure-log-admin-password",
+                        },
+                    )
+                    self.assertEqual(success.status_code, 200)
+
+                with TestClient(
+                    ClientAddressOverride(app, "192.168.1.50"),
+                    raise_server_exceptions=False,
+                    base_url="http://192.168.1.1:8000",
+                ) as lan_client:
+                    lan_response = lan_client.get(
+                        "/api/site/courses?token=lan-secret&x=1",
+                        headers={
+                            "CF-Connecting-IP": "203.0.113.99",
+                            "CF-Ray": "lan-ray",
+                            "User-Agent": "LanBrowser/1.0",
+                            "Cookie": "site_access_token=lan-cookie",
+                        },
+                    )
+                    self.assertEqual(lan_response.status_code, 200)
+
+                with connection() as conn:
+                    rows = [
+                        dict(row) for row in conn.execute(
+                            "SELECT * FROM request_logs ORDER BY id DESC LIMIT 3"
+                        ).fetchall()
+                    ]
+                self.assertEqual(len(rows), 3)
+                lan_row, success_row, failed_row = rows
+
+                self.assertEqual(failed_row["client_ip"], "203.0.113.50")
+                self.assertEqual(failed_row["method"], "POST")
+                self.assertEqual(failed_row["path"], "/api/site/auth/login")
+                self.assertIn("token=***", failed_row["query_string"])
+                self.assertIn("safe=1", failed_row["query_string"])
+                self.assertNotIn("query-secret", failed_row["query_string"])
+                self.assertIn('"username":"neo"', failed_row["request_body"])
+                self.assertIn('"password":"***"', failed_row["request_body"])
+                self.assertIn('"totp_code":"***"', failed_row["request_body"])
+                self.assertEqual(failed_row["status_code"], 401)
+                self.assertGreaterEqual(failed_row["response_time_ms"], 0)
+                self.assertEqual(failed_row["user_agent"], "AttackTest/1.0")
+                self.assertEqual(failed_row["cf_ray"], "ray-12345")
+                self.assertEqual(failed_row["login_result"], "failure")
+                self.assertEqual(failed_row["attempted_username"], "neo")
+                self.assertEqual(len(failed_row["request_id"]), 32)
+                self.assertTrue(failed_row["timestamp_utc"].endswith("Z"))
+                combined = " ".join(str(value) for value in failed_row.values())
+                for secret in (
+                    "SuperSecretPassword!",
+                    "123456",
+                    "query-secret",
+                    "cookie-secret",
+                ):
+                    self.assertNotIn(secret, combined)
+
+                self.assertEqual(success_row["login_result"], "success")
+                self.assertEqual(success_row["attempted_username"], "log-admin")
+                self.assertNotIn(
+                    "a-secure-log-admin-password",
+                    str(success_row["request_body"]),
+                )
+                self.assertNotEqual(
+                    failed_row["request_id"], success_row["request_id"]
+                )
+
+                self.assertEqual(lan_row["client_ip"], "192.168.1.50")
+                self.assertNotEqual(lan_row["client_ip"], "203.0.113.99")
+                self.assertIn("token=***", lan_row["query_string"])
+                self.assertIn("x=1", lan_row["query_string"])
+                self.assertNotIn("lan-secret", str(lan_row.values()))
+                self.assertEqual(lan_row["login_result"], "")
+                self.assertEqual(lan_row["attempted_username"], "")
+                self.assertEqual(lan_row["cf_ray"], "lan-ray")
+                self.assertNotEqual(lan_row["request_id"], failed_row["request_id"])
+                self.assertNotIn("lan-cookie", str(lan_row.values()))
+
+    def test_request_logging_error_does_not_break_request(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(settings, "database_path", Path(directory) / "test.db"), \
+                    patch.object(settings, "tunnel_mode", "direct"), \
+                    patch.object(settings, "trusted_proxies", set()), \
+                    patch("backend.app.main.start_inventory_monitor"), \
+                    patch("backend.app.main.start_connection_monitor"), \
+                    patch("backend.app.main.start_packet_monitor"), \
+                    patch("backend.app.main.start_firewall_drop_monitor"), \
+                    patch(
+                        "backend.app.services.request_logging.record_request_log",
+                        side_effect=RuntimeError("log storage unavailable"),
+                    ):
+                initialize_database()
+                with TestClient(app, raise_server_exceptions=False) as client:
+                    response = client.get("/api/health")
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.json(), {"status": "ok"})
+
     def test_alert_websocket_requires_admin_authentication(self):
         with tempfile.TemporaryDirectory() as directory:
             with patch.object(settings, "database_path", Path(directory) / "test.db"):
