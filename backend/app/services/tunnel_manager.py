@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from urllib.error import URLError
+from urllib.parse import urlsplit
 from urllib.request import urlopen
 
 import psutil
@@ -27,6 +28,7 @@ _manager_process: subprocess.Popen | None = None
 _last_health_check = ""
 _last_health_result: bool | None = None
 _announced_url = ""
+_observed_hostname = ""
 
 
 def parse_cloudflare_url(output: str) -> str | None:
@@ -100,6 +102,42 @@ def _tailscale_status() -> dict:
         "magic_dns": (self_status.get("DNSName") or "").rstrip("."),
         "error": "",
     }
+
+
+def _normalize_hostname(value: str | None) -> str:
+    text = (value or "").strip()
+    if not text:
+        return ""
+    candidate = urlsplit(text).hostname if "://" in text else urlsplit(f"//{text}").hostname
+    return (candidate or "").strip().lower().rstrip(".")[:253]
+
+
+def note_tunnel_hostname(hostname: str | None, via_tunnel: str | None = None) -> str:
+    """Remember the hostname seen on requests that arrived through a tunnel.
+
+    Direct/LAN requests are intentionally ignored so they can never overwrite
+    the current public tunnel hostname.
+    """
+    global _observed_hostname
+    via = (via_tunnel or "").strip().lower()
+    if via not in {"cloudflare", "ngrok"}:
+        return _observed_hostname
+    normalized = _normalize_hostname(hostname)
+    if normalized:
+        _observed_hostname = normalized
+    return _observed_hostname
+
+
+def current_tunnel_hostname() -> str:
+    """Return the active tunnel hostname without starting or changing a tunnel."""
+    if _observed_hostname:
+        return _observed_hostname
+    state = _read_state()
+    if state.get("mode") in {"cloudflare", "ngrok"}:
+        candidate = _normalize_hostname(state.get("public_url"))
+        if candidate:
+            return candidate
+    return _normalize_hostname(settings.public_access_url)
 
 
 def public_access_status() -> dict:

@@ -174,7 +174,7 @@ export default function AccessMonitor() {
   const [networkStats, setNetworkStats] = useState({ visitors_by_network: [], requests_by_interface: [] });
   const [diagnostics, setDiagnostics] = useState(null);
   const [filters, setFilters] = useState({
-    network_type: "", via_tunnel: "", interface: "", ip_version: "", status: "", hours: "24",
+    network_type: "", via_tunnel: "", interface: "", ip_version: "", status: "", hours: "24", tunnel_scope: "current",
   });
   const [search, setSearch] = useState("");
   const [selectedVisitorKey, setSelectedVisitorKey] = useState("");
@@ -205,12 +205,16 @@ export default function AccessMonitor() {
     if (filters.ip_version) params.set("ip_version", filters.ip_version);
     if (filters.status) params.set("status", filters.status);
     if (filters.hours) params.set("since", String(Date.now() / 1000 - Number(filters.hours) * 3600));
+    const tunnelScope = filters.tunnel_scope || "current";
+    params.set("tunnel_scope", tunnelScope);
     const query = params.toString();
+    const activityParams = new URLSearchParams({ limit: "100", tunnel_scope: tunnelScope });
+    const statsParams = new URLSearchParams({ tunnel_scope: tunnelScope });
     const results = await Promise.allSettled([
       client.get(`/api/admin/access/visitors${query ? `?${query}` : ""}`),
       client.get("/api/admin/access/interfaces"),
-      client.get("/api/admin/access/stats-by-network"),
-      client.get("/api/admin/access/network-activity?limit=100"),
+      client.get(`/api/admin/access/stats-by-network?${statsParams}`),
+      client.get(`/api/admin/access/network-activity?${activityParams}`),
     ]);
     const failures = [];
     const next = {};
@@ -277,11 +281,12 @@ export default function AccessMonitor() {
       return undefined;
     }
     let active = true;
-    client.get(`/api/admin/access/visitors/${encodeURIComponent(selectedVisitorKey)}`)
+    const tunnelScope = encodeURIComponent(filters.tunnel_scope || "current");
+    client.get(`/api/admin/access/visitors/${encodeURIComponent(selectedVisitorKey)}?tunnel_scope=${tunnelScope}`)
       .then(({ data }) => { if (active) setDetail(data); })
       .catch(() => { if (active) setDetail(null); });
     return () => { active = false; };
-  }, [selectedVisitorKey]);
+  }, [selectedVisitorKey, filters.tunnel_scope]);
 
   function captureScrollSnapshot() {
     restoreScrollRef.current = {
@@ -382,6 +387,12 @@ export default function AccessMonitor() {
 
   function updateFilter(key, value) {
     setPage(0);
+    if (key === "tunnel_scope") {
+      setSelectedVisitorKey("");
+      setSelectedVisitorLabel("");
+      setDetail(null);
+      setSelectedActivity(null);
+    }
     setFilters((current) => ({ ...current, [key]: value }));
   }
 
@@ -400,6 +411,7 @@ export default function AccessMonitor() {
     <section className="panel access-monitor-panel"><div className="section-heading"><div><div className="eyebrow">ACADEMY VISITORS</div><h2>Devices that accessed SectorNova Learning Academy</h2></div><button className="secondary-button" onClick={() => downloadCsv(filtered)}>Export CSV</button></div>
       <div className="access-filters">
         <input aria-label="Search visitors" placeholder="Search IP or interface" value={search} onChange={(event) => { setSearch(event.target.value); setPage(0); }} />
+        <select aria-label="Tunnel activity scope" value={filters.tunnel_scope} onChange={(event) => updateFilter("tunnel_scope", event.target.value)}><option value="current">Current access</option><option value="history">History — older tunnel links</option></select>
         <select aria-label="Tunnel filter" value={filters.via_tunnel} onChange={(event) => updateFilter("via_tunnel", event.target.value)}><option value="">All access paths</option><option value="direct">Direct</option><option value="cloudflare">Cloudflare</option><option value="ngrok">ngrok</option><option value="tailscale">Tailscale</option></select>
         <select aria-label="Network type filter" value={filters.network_type} onChange={(event) => updateFilter("network_type", event.target.value)}><option value="">All network types</option><option value="lan">Same network</option><option value="other-subnet">Different network</option><option value="vm-nat">NAT</option><option value="vpn">VPN</option><option value="docker">Docker</option>{Object.entries(NETWORK_LABELS).filter(([key]) => !["lan", "other-subnet", "vm-nat", "vpn", "docker"].includes(key)).map(([key, label]) => <option value={key} key={key}>{label}</option>)}</select>
         <select aria-label="Interface filter" value={filters.interface} onChange={(event) => updateFilter("interface", event.target.value)}><option value="">All interfaces</option>{interfaces.map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}</select>

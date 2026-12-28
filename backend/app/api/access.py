@@ -19,6 +19,7 @@ from backend.app.services.network_inventory import (
 )
 from backend.app.services.reverse_dns import resolve_cached
 from backend.app.services.neighbor_cache import resolve_mac_cached
+from backend.app.services.tunnel_manager import current_tunnel_hostname
 
 router = APIRouter(
     prefix="/api/admin/access",
@@ -42,6 +43,36 @@ ACADEMY_HTTP_FILTER = (
     "AND path NOT LIKE '/docs/%' "
     "AND path NOT LIKE '/assets/%'"
 )
+
+_TUNNEL_IS_CLAUSE = "(via_tunnel IN ('cloudflare', 'ngrok'))"
+_TUNNEL_NOT_CLAUSE = "(via_tunnel IS NULL OR via_tunnel NOT IN ('cloudflare', 'ngrok'))"
+_TUNNEL_HOST_EXPR = "LOWER(RTRIM(TRIM(COALESCE(tunnel_hostname, '')), '.'))"
+
+
+def _normalize_tunnel_scope(tunnel_scope: str | None, history: bool = False) -> str:
+    value = (tunnel_scope or "current").strip().lower()
+    if history or value in {"history", "old"}:
+        return "history"
+    if value == "all":
+        return "all"
+    return "current"
+
+
+def _tunnel_scope_clause(scope: str) -> tuple[str, tuple]:
+    scope = (scope or "current").strip().lower()
+    if scope == "all":
+        return "1 = 1", ()
+    current = current_tunnel_hostname().strip().lower().rstrip(".")
+    if scope == "history":
+        if current:
+            return f"({_TUNNEL_IS_CLAUSE} AND {_TUNNEL_HOST_EXPR} != ?)", (current,)
+        return _TUNNEL_IS_CLAUSE, ()
+    if current:
+        return (
+            f"({_TUNNEL_NOT_CLAUSE} OR {_TUNNEL_HOST_EXPR} = ?)",
+            (current,),
+        )
+    return _TUNNEL_NOT_CLAUSE, ()
 
 
 def _unique_values(values) -> list:
@@ -103,13 +134,17 @@ def _activity_from_event(event: dict) -> dict:
     }
 
 
-def _visitor_rows() -> list[dict]:
+def _visitor_rows(tunnel_scope: str = "current") -> list[dict]:
+    scope = _normalize_tunnel_scope(tunnel_scope)
+    scope_clause, scope_params = _tunnel_scope_clause(scope)
+    current_host = current_tunnel_hostname().strip().lower().rstrip(".")
     with connection() as conn:
         select_extra = _event_select_extras(conn)
         events = conn.execute(
             f"SELECT *{select_extra} FROM visitor_events "
-            f"WHERE {ACADEMY_HTTP_FILTER} "
-            "ORDER BY timestamp DESC, id DESC"
+            f"WHERE {ACADEMY_HTTP_FILTER} AND {scope_clause} "
+            "ORDER BY timestamp DESC, id DESC",
+            scope_params,
         ).fetchall()
         grouped: dict[str, list[dict]] = {}
         ignored_ips: dict[str, bool] = {}
@@ -163,6 +198,14 @@ def _visitor_rows() -> list[dict]:
         ipv6_addresses = [address for address in addresses if ":" in address]
         main_ip = ipv4_addresses[0] if ipv4_addresses else ipv6_addresses[0]
         device_id = (latest.get("device_id") or "").strip()
+        via_tunnel = latest.get("via_tunnel") or "direct"
+        tunnel_hostname = (
+            (latest.get("tunnel_hostname") or "").strip().lower().rstrip(".")
+        )
+        tunnel_current = (
+            via_tunnel not in {"cloudflare", "ngrok"}
+            or bool(current_host and tunnel_hostname == current_host)
+        )
         ports = sorted({
             int(value)
             for address in addresses
@@ -221,8 +264,9 @@ def _visitor_rows() -> list[dict]:
             "last_dest_port": latest.get("dest_port"),
             "last_dest_ip": latest.get("dest_ip") or "",
             "last_layer": latest.get("layer") or "HTTP",
-            "via_tunnel": latest.get("via_tunnel") or "direct",
-            "tunnel_hostname": latest.get("tunnel_hostname") or "",
+            "via_tunnel": via_tunnel,
+            "tunnel_hostname": tunnel_hostname,
+            "tunnel_current": tunnel_current,
             "country": latest.get("country"),
             "source": latest.get("source") or "visitor",
             "failed_logins": failed_logins,
@@ -261,6 +305,11 @@ def live(limit: int = Query(default=100, ge=1, le=500)) -> list[dict]:
     return [dict(row) for row in rows]
 
 
+@router.get("/tunnel-status")
+def tunnel_status() -> dict:
+    return {"current_hostname": current_tunnel_hostname()}
+
+
 @router.get("/visitors")
 def visitors(
     network_type: str | None = None,
@@ -270,8 +319,11 @@ def visitors(
     status: str | None = None,
     since: float | None = None,
     until: float | None = None,
+    tunnel_scope: str | None = None,
+    history: bool = False,
 ) -> list[dict]:
-    rows = _visitor_rows()
+    scope = _normalize_tunnel_scope(tunnel_scope, history)
+    rows = _visitor_rows(scope)
     if network_type:
         rows = [row for row in rows if row["network_type"] == network_type]
     if via_tunnel:
@@ -298,8 +350,8 @@ def _visitor_event_port_columns(conn) -> tuple[str, str]:
     return source, protocol
 
 
-def _find_visitor(identifier: str) -> dict | None:
-    rows = _visitor_rows()
+def _find_visitor(identifier: str, tunnel_scope: str = "current") -> dict | None:
+    rows = _visitor_rows(tunnel_scope)
     for visitor in rows:
         if identifier and (
             visitor.get("visitor_key") == identifier
@@ -318,21 +370,22 @@ def _find_visitor(identifier: str) -> dict | None:
     return None
 
 
-def _visitor_timeline_events(conn, visitor: dict):
+def _visitor_timeline_events(conn, visitor: dict, tunnel_scope: str = "current"):
     select_extra = _event_select_extras(conn)
     columns = {
         row["name"] for row in conn.execute("PRAGMA table_info(visitor_events)")
     }
     addresses = visitor.get("ip_addresses") or [visitor["client_ip"]]
     placeholders = ",".join("?" for _ in addresses)
+    scope_clause, scope_params = _tunnel_scope_clause(tunnel_scope)
     device_id = visitor.get("device_id") or ""
     if device_id and "device_id" in columns:
         return conn.execute(
             f"SELECT *{select_extra} FROM visitor_events "
             f"WHERE device_id = ? AND client_ip IN ({placeholders}) "
-            f"AND {ACADEMY_HTTP_FILTER} "
+            f"AND {ACADEMY_HTTP_FILTER} AND {scope_clause} "
             "ORDER BY timestamp DESC, id DESC LIMIT 1000",
-            (device_id, *addresses),
+            (device_id, *addresses, *scope_params),
         ).fetchall()
     device_clause = (
         "AND (device_id IS NULL OR device_id = '') "
@@ -342,27 +395,33 @@ def _visitor_timeline_events(conn, visitor: dict):
     return conn.execute(
         f"SELECT *{select_extra} FROM visitor_events "
         f"WHERE client_ip IN ({placeholders}) {device_clause}"
-        f"AND {ACADEMY_HTTP_FILTER} "
+        f"AND {ACADEMY_HTTP_FILTER} AND {scope_clause} "
         "ORDER BY timestamp DESC, id DESC LIMIT 1000",
-        tuple(addresses),
+        (*addresses, *scope_params),
     ).fetchall()
 
 
 @router.get("/visitors/{ip}")
-def visitor_detail(ip: str) -> dict:
+def visitor_detail(
+    ip: str,
+    tunnel_scope: str | None = None,
+    history: bool = False,
+) -> dict:
     identifier = unquote(ip)
-    visitor = _find_visitor(identifier)
+    scope = _normalize_tunnel_scope(tunnel_scope, history)
+    visitor = _find_visitor(identifier, scope)
     if not visitor:
         raise HTTPException(status_code=404, detail="Visitor not found")
     addresses = visitor.get("ip_addresses") or [visitor["client_ip"]]
     placeholders = ",".join("?" for _ in addresses)
     with connection() as conn:
-        events = _visitor_timeline_events(conn, visitor)
+        events = _visitor_timeline_events(conn, visitor, scope)
         alerts = conn.execute(
             "SELECT * FROM alerts WHERE client_ip IN "
             f"({placeholders}) ORDER BY timestamp DESC LIMIT 100",
             tuple(addresses),
         ).fetchall()
+    visitor["tunnel_scope"] = scope
     visitor["timeline"] = [dict(row) for row in events]
     visitor["urls"] = _unique_values(row["path"] for row in visitor["timeline"])
     visitor["methods"] = _unique_values(row["method"] for row in visitor["timeline"])
@@ -466,12 +525,20 @@ def reachability_diagnostics() -> dict:
 
 
 @router.get("/network-activity")
-def network_activity(limit: int = Query(default=100, ge=1, le=500)) -> list[dict]:
+def network_activity(
+    limit: int = Query(default=100, ge=1, le=500),
+    tunnel_scope: str | None = None,
+    history: bool = False,
+) -> list[dict]:
+    scope = _normalize_tunnel_scope(tunnel_scope, history)
+    scope_clause, scope_params = _tunnel_scope_clause(scope)
     with connection() as conn:
         academy_ips = {
             row["client_ip"]
             for row in conn.execute(
-                f"SELECT DISTINCT client_ip FROM visitor_events WHERE {ACADEMY_HTTP_FILTER}"
+                f"SELECT DISTINCT client_ip FROM visitor_events "
+                f"WHERE {ACADEMY_HTTP_FILTER} AND {scope_clause}",
+                scope_params,
             ).fetchall()
         }
         source_port_column, protocol_column = _visitor_event_port_columns(conn)
@@ -542,18 +609,25 @@ def stats() -> dict:
 
 
 @router.get("/stats-by-network")
-def stats_by_network() -> dict:
+def stats_by_network(
+    tunnel_scope: str | None = None,
+    history: bool = False,
+) -> dict:
+    scope = _normalize_tunnel_scope(tunnel_scope, history)
+    scope_clause, scope_params = _tunnel_scope_clause(scope)
     by_network: dict[str, int] = {}
     by_interface: dict[str, int] = {}
     with connection() as conn:
         network_rows = conn.execute(
             f"SELECT DISTINCT client_ip, network_type FROM visitor_events "
-            f"WHERE {ACADEMY_HTTP_FILTER}"
+            f"WHERE {ACADEMY_HTTP_FILTER} AND {scope_clause}",
+            scope_params,
         ).fetchall()
         interface_rows = conn.execute(
             f"SELECT client_ip, interface_name, COUNT(*) AS requests "
-            f"FROM visitor_events WHERE {ACADEMY_HTTP_FILTER} "
-            "GROUP BY client_ip, interface_name"
+            f"FROM visitor_events WHERE {ACADEMY_HTTP_FILTER} AND {scope_clause} "
+            "GROUP BY client_ip, interface_name",
+            scope_params,
         ).fetchall()
     for row in network_rows:
         if should_ignore_visitor_ip(row["client_ip"]):

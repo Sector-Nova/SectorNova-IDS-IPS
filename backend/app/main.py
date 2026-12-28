@@ -56,6 +56,7 @@ from backend.app.services.network_inventory import (
     stop_inventory_monitor,
 )
 from backend.app.services.packet_monitor import start_packet_monitor, stop_packet_monitor
+from backend.app.services.tunnel_manager import note_tunnel_hostname
 
 logger = logging.getLogger(__name__)
 
@@ -245,6 +246,8 @@ class AccessLoggingMiddleware:
             peer_ip, headers, settings.trusted_proxies, settings.tunnel_mode
         )
         client_ip = identity.client_ip
+        if identity.via_tunnel in {"cloudflare", "ngrok"} and identity.tunnel_hostname:
+            note_tunnel_hostname(identity.tunnel_hostname, identity.via_tunnel)
         server = scope.get("server")
         dest_ip = server[0] if server else ""
         dest_port = server[1] if server else None

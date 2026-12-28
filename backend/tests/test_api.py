@@ -1,6 +1,7 @@
 import tempfile
 import sqlite3
 import socket
+import time
 from types import SimpleNamespace
 import unittest
 from pathlib import Path
@@ -23,6 +24,7 @@ from backend.app.db.database import (
     connection,
     create_admin_if_missing,
     initialize_database,
+    record_visitor_event,
     set_blocked_ip,
 )
 from backend.app.main import app
@@ -33,6 +35,7 @@ from backend.app.services.network_inventory import (
     should_ignore_visitor_ip,
     startup_interface_urls,
 )
+from backend.app.services import tunnel_manager
 from backend.app.services.tunnel_manager import (
     parse_cloudflare_url,
     parse_ngrok_url,
@@ -566,6 +569,7 @@ class StarterTests(unittest.TestCase):
                     patch.object(settings, "tunnel_mode", "cloudflare"), \
                     patch.object(settings, "trusted_proxies", {"127.0.0.1/32", "::1/128"}), \
                     patch.object(settings, "debug_whoami", True), \
+                    patch.object(tunnel_manager, "_observed_hostname", ""), \
                     patch("backend.app.main.get_interfaces", return_value=interfaces), \
                     patch("backend.app.services.network_inventory.get_interfaces", return_value=interfaces), \
                     patch("backend.app.main.start_inventory_monitor"), \
@@ -652,6 +656,208 @@ class StarterTests(unittest.TestCase):
                         303,
                     )
                     self.assertEqual(admin_client.get("/admin/login").status_code, 200)
+
+    def test_tunnel_history_keeps_old_links_out_of_default_access_view(self):
+        interfaces = [{
+            "name": "eth0",
+            "network_type": "ethernet",
+            "ipv4": ["192.168.1.1"],
+            "ipv6": [],
+            "is_up": True,
+            "addresses": [{
+                "family": "IPv4", "ip": "192.168.1.1",
+                "netmask": "255.255.255.0", "broadcast": "192.168.1.255",
+            }],
+        }]
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "tunnel-state.json"
+            with patch.object(settings, "database_path", Path(directory) / "test.db"), \
+                    patch.object(settings, "tunnel_mode", "cloudflare"), \
+                    patch.object(settings, "trusted_proxies", {"127.0.0.1/32", "::1/128"}), \
+                    patch.object(settings, "public_access_url", ""), \
+                    patch.object(tunnel_manager, "STATE_PATH", state_path), \
+                    patch.object(tunnel_manager, "_observed_hostname", ""), \
+                    patch("backend.app.main.get_interfaces", return_value=interfaces), \
+                    patch("backend.app.services.network_inventory.get_interfaces", return_value=interfaces), \
+                    patch("backend.app.main.start_inventory_monitor"), \
+                    patch("backend.app.main.start_connection_monitor"), \
+                    patch("backend.app.main.start_packet_monitor"), \
+                    patch("backend.app.main.start_firewall_drop_monitor"):
+                initialize_database()
+                create_admin_if_missing(
+                    "history-admin",
+                    hash_password("a-secure-history-admin-password"),
+                )
+                with connection() as conn:
+                    conn.execute(
+                        "UPDATE users SET must_change_password = 0 WHERE username = ?",
+                        ("history-admin",),
+                    )
+                token = create_access_token("history-admin", audience="admin")
+                auth = {"Authorization": f"Bearer {token}"}
+
+                self.assertEqual(tunnel_manager.current_tunnel_hostname(), "")
+                state_path.write_text(
+                    '{"mode": "cloudflare", "public_url": '
+                    '"https://saved-state.trycloudflare.com"}',
+                    encoding="utf-8",
+                )
+                self.assertEqual(
+                    tunnel_manager.current_tunnel_hostname(),
+                    "saved-state.trycloudflare.com",
+                )
+                state_path.unlink()
+
+                with TestClient(
+                    ClientAddressOverride(app, "127.0.0.1"),
+                    raise_server_exceptions=False,
+                    base_url="http://current-link.trycloudflare.com",
+                ) as tunnel_client:
+                    response = tunnel_client.get(
+                        "/api/site/courses",
+                        headers={"CF-Connecting-IP": "203.0.113.21"},
+                    )
+                    self.assertEqual(response.status_code, 200)
+
+                with TestClient(
+                    ClientAddressOverride(app, "192.168.1.50"),
+                    raise_server_exceptions=False,
+                    base_url="http://lan-overwrite.trycloudflare.com",
+                ) as lan_client:
+                    response = lan_client.get("/api/site/courses")
+                    self.assertEqual(response.status_code, 200)
+
+                self.assertEqual(
+                    tunnel_manager.current_tunnel_hostname(),
+                    "current-link.trycloudflare.com",
+                )
+                self.assertEqual(
+                    tunnel_manager.note_tunnel_hostname(
+                        "ignored.trycloudflare.com", "direct"
+                    ),
+                    "current-link.trycloudflare.com",
+                )
+                with connection() as conn:
+                    lan_event = conn.execute(
+                        "SELECT via_tunnel, tunnel_hostname FROM visitor_events "
+                        "WHERE client_ip = '192.168.1.50' ORDER BY id DESC LIMIT 1"
+                    ).fetchone()
+                self.assertEqual(lan_event["via_tunnel"], "direct")
+                self.assertEqual(lan_event["tunnel_hostname"], "")
+
+                self.assertTrue(record_visitor_event({
+                    "timestamp": time.time() - 120,
+                    "peer_ip": "127.0.0.1",
+                    "client_ip": "203.0.113.88",
+                    "dest_ip": "192.168.1.1",
+                    "dest_port": 8000,
+                    "interface_name": "eth0",
+                    "network_type": "tunnel-public",
+                    "ip_version": 4,
+                    "layer": "HTTP",
+                    "method": "GET",
+                    "path": "/api/site/courses",
+                    "status_code": 200,
+                    "user_agent": "Old Tunnel Browser",
+                    "portal": "site",
+                    "via_tunnel": "cloudflare",
+                    "tunnel_hostname": "old-link.trycloudflare.com",
+                    "source": "visitor",
+                    "device_id": "OLD-DEVICE-0001",
+                }))
+
+                with TestClient(
+                    ClientAddressOverride(app, "127.0.0.1"),
+                    raise_server_exceptions=False,
+                ) as admin_client:
+                    status = admin_client.get(
+                        "/api/admin/access/tunnel-status", headers=auth,
+                    )
+                    self.assertEqual(status.status_code, 200)
+                    self.assertEqual(
+                        status.json()["current_hostname"],
+                        "current-link.trycloudflare.com",
+                    )
+
+                    default_listing = admin_client.get(
+                        "/api/admin/access/visitors", headers=auth,
+                    )
+                    self.assertEqual(default_listing.status_code, 200)
+                    default_rows = {
+                        row["client_ip"]: row for row in default_listing.json()
+                    }
+                    self.assertIn("203.0.113.21", default_rows)
+                    self.assertIn("192.168.1.50", default_rows)
+                    self.assertNotIn("203.0.113.88", default_rows)
+                    self.assertEqual(
+                        default_rows["203.0.113.21"]["tunnel_hostname"],
+                        "current-link.trycloudflare.com",
+                    )
+                    self.assertTrue(default_rows["203.0.113.21"]["tunnel_current"])
+                    self.assertEqual(
+                        default_rows["192.168.1.50"]["via_tunnel"], "direct",
+                    )
+                    self.assertTrue(default_rows["192.168.1.50"]["tunnel_current"])
+
+                    history_listing = admin_client.get(
+                        "/api/admin/access/visitors?tunnel_scope=history",
+                        headers=auth,
+                    )
+                    self.assertEqual(history_listing.status_code, 200)
+                    history_rows = {
+                        row["client_ip"]: row for row in history_listing.json()
+                    }
+                    self.assertIn("203.0.113.88", history_rows)
+                    self.assertNotIn("203.0.113.21", history_rows)
+                    self.assertNotIn("192.168.1.50", history_rows)
+                    self.assertEqual(
+                        history_rows["203.0.113.88"]["tunnel_hostname"],
+                        "old-link.trycloudflare.com",
+                    )
+                    self.assertFalse(history_rows["203.0.113.88"]["tunnel_current"])
+
+                    self.assertEqual(
+                        admin_client.get(
+                            "/api/admin/access/visitors/OLD-DEVICE-0001",
+                            headers=auth,
+                        ).status_code,
+                        404,
+                    )
+                    old_detail = admin_client.get(
+                        "/api/admin/access/visitors/OLD-DEVICE-0001"
+                        "?tunnel_scope=history",
+                        headers=auth,
+                    )
+                    self.assertEqual(old_detail.status_code, 200)
+                    old_payload = old_detail.json()
+                    self.assertEqual(old_payload["tunnel_scope"], "history")
+                    self.assertTrue(old_payload["timeline"])
+                    self.assertTrue(all(
+                        event["tunnel_hostname"] == "old-link.trycloudflare.com"
+                        for event in old_payload["timeline"]
+                    ))
+
+                    current_detail = admin_client.get(
+                        "/api/admin/access/visitors/203.0.113.21",
+                        headers=auth,
+                    )
+                    self.assertEqual(current_detail.status_code, 200)
+                    self.assertTrue(all(
+                        event["tunnel_hostname"] == "current-link.trycloudflare.com"
+                        for event in current_detail.json()["timeline"]
+                    ))
+
+                    current_stats = admin_client.get(
+                        "/api/admin/access/stats-by-network", headers=auth,
+                    )
+                    history_stats = admin_client.get(
+                        "/api/admin/access/stats-by-network?tunnel_scope=history",
+                        headers=auth,
+                    )
+                    self.assertEqual(current_stats.status_code, 200)
+                    self.assertEqual(history_stats.status_code, 200)
+                    self.assertTrue(current_stats.json()["visitors_by_network"])
+                    self.assertTrue(history_stats.json()["visitors_by_network"])
 
     def test_tailscale_peer_is_recorded_as_vpn(self):
         tailscale_interfaces = [{
