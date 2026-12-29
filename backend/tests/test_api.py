@@ -1,3 +1,5 @@
+from datetime import datetime, timedelta, timezone
+import json
 import tempfile
 import sqlite3
 import socket
@@ -21,9 +23,11 @@ from backend.app.core.security import (
     validate_password_strength,
 )
 from backend.app.db.database import (
+    add_user,
     connection,
     create_admin_if_missing,
     initialize_database,
+    record_request_log,
     record_visitor_event,
     set_blocked_ip,
 )
@@ -1236,15 +1240,11 @@ class StarterTests(unittest.TestCase):
                     patch("backend.app.main.start_packet_monitor"), \
                     patch("backend.app.main.start_firewall_drop_monitor"):
                 initialize_database()
-                create_admin_if_missing(
-                    "log-admin",
-                    hash_password("a-secure-log-admin-password"),
+                add_user(
+                    "neo",
+                    hash_password("SuperSecretSitePassword!"),
+                    "user",
                 )
-                with connection() as conn:
-                    conn.execute(
-                        "UPDATE users SET must_change_password = 0 WHERE username = ?",
-                        ("log-admin",),
-                    )
 
                 with TestClient(
                     ClientAddressOverride(app, "127.0.0.1"),
@@ -1257,28 +1257,32 @@ class StarterTests(unittest.TestCase):
                             "CF-Connecting-IP": "203.0.113.50",
                             "CF-Ray": "ray-12345",
                             "User-Agent": "AttackTest/1.0",
-                            "Cookie": "admin_access_token=cookie-secret",
+                            "Cookie": "site_access_token=cookie-secret",
+                            "Authorization": "Bearer auth-secret",
                         },
                         json={
                             "username": "neo",
-                            "password": "SuperSecretPassword!",
+                            "password": "WrongSecretPassword!",
                             "totp_code": "123456",
                         },
                     )
                     self.assertEqual(response.status_code, 401)
 
                     success = tunnel_client.post(
-                        "/api/admin/auth/login",
+                        "/api/site/auth/login",
                         headers={
+                            "CF-Connecting-IP": "203.0.113.50",
                             "CF-Ray": "ray-12346",
                             "User-Agent": "AttackTest/1.0",
+                            "Cookie": "site_access_token=cookie-secret",
                         },
                         json={
-                            "username": "log-admin",
-                            "password": "a-secure-log-admin-password",
+                            "username": "neo",
+                            "password": "SuperSecretSitePassword!",
                         },
                     )
                     self.assertEqual(success.status_code, 200)
+                    site_token = success.json()["access_token"]
 
                 with TestClient(
                     ClientAddressOverride(app, "192.168.1.50"),
@@ -1299,13 +1303,14 @@ class StarterTests(unittest.TestCase):
                 with connection() as conn:
                     rows = [
                         dict(row) for row in conn.execute(
-                            "SELECT * FROM request_logs ORDER BY id DESC LIMIT 3"
+                            "SELECT * FROM request_logs ORDER BY id DESC LIMIT 4"
                         ).fetchall()
                     ]
                 self.assertEqual(len(rows), 3)
                 lan_row, success_row, failed_row = rows
 
                 self.assertEqual(failed_row["client_ip"], "203.0.113.50")
+                self.assertEqual(failed_row["host"], "current-link.trycloudflare.com")
                 self.assertEqual(failed_row["method"], "POST")
                 self.assertEqual(failed_row["path"], "/api/site/auth/login")
                 self.assertIn("token=***", failed_row["query_string"])
@@ -1322,26 +1327,55 @@ class StarterTests(unittest.TestCase):
                 self.assertEqual(failed_row["attempted_username"], "neo")
                 self.assertEqual(len(failed_row["request_id"]), 32)
                 self.assertTrue(failed_row["timestamp_utc"].endswith("Z"))
+                self.assertGreater(failed_row["request_size"], 0)
+                self.assertGreater(failed_row["response_size"], 0)
+                self.assertIn(
+                    "Invalid username or password", failed_row["response_body"]
+                )
+                failed_request_headers = {
+                    item["name"].lower(): item["value"]
+                    for item in json.loads(failed_row["request_headers"])
+                }
+                self.assertEqual(failed_request_headers["cookie"], "***")
+                self.assertEqual(failed_request_headers["authorization"], "***")
+                self.assertIn("application/json", failed_request_headers["content-type"])
+                failed_response_headers = {
+                    item["name"].lower(): item["value"]
+                    for item in json.loads(failed_row["response_headers"])
+                }
+                self.assertIn("application/json", failed_response_headers["content-type"])
                 combined = " ".join(str(value) for value in failed_row.values())
                 for secret in (
-                    "SuperSecretPassword!",
+                    "WrongSecretPassword!",
                     "123456",
                     "query-secret",
                     "cookie-secret",
+                    "auth-secret",
                 ):
                     self.assertNotIn(secret, combined)
 
                 self.assertEqual(success_row["login_result"], "success")
-                self.assertEqual(success_row["attempted_username"], "log-admin")
+                self.assertEqual(success_row["attempted_username"], "neo")
+                self.assertIn('"password":"***"', success_row["request_body"])
                 self.assertNotIn(
-                    "a-secure-log-admin-password",
+                    "SuperSecretSitePassword!",
                     str(success_row["request_body"]),
                 )
+                self.assertIn('"access_token":"***"', success_row["response_body"])
+                self.assertNotIn(site_token, str(success_row.values()))
+                self.assertGreater(success_row["request_size"], 0)
+                self.assertEqual(success_row["response_size"], len(success.content))
+                success_response_headers = {
+                    item["name"].lower(): item["value"]
+                    for item in json.loads(success_row["response_headers"])
+                }
+                self.assertEqual(success_response_headers["set-cookie"], "***")
                 self.assertNotEqual(
                     failed_row["request_id"], success_row["request_id"]
                 )
 
                 self.assertEqual(lan_row["client_ip"], "192.168.1.50")
+                self.assertEqual(lan_row["host"], "192.168.1.1:8000")
                 self.assertNotEqual(lan_row["client_ip"], "203.0.113.99")
                 self.assertIn("token=***", lan_row["query_string"])
                 self.assertIn("x=1", lan_row["query_string"])
@@ -1351,6 +1385,400 @@ class StarterTests(unittest.TestCase):
                 self.assertEqual(lan_row["cf_ray"], "lan-ray")
                 self.assertNotEqual(lan_row["request_id"], failed_row["request_id"])
                 self.assertNotIn("lan-cookie", str(lan_row.values()))
+                lan_request_headers = {
+                    item["name"].lower(): item["value"]
+                    for item in json.loads(lan_row["request_headers"])
+                }
+                self.assertEqual(lan_request_headers["cookie"], "***")
+                self.assertEqual(lan_row["response_size"], len(lan_response.content))
+                self.assertTrue(lan_row["response_body"].startswith("["))
+
+    def test_traffic_capture_only_academy_excludes_admin_health_and_status(self):
+        from backend.app.services.request_logging import should_capture_path
+
+        self.assertFalse(should_capture_path("/api/health"))
+        self.assertFalse(should_capture_path("/api/public-access/status"))
+        self.assertFalse(should_capture_path("/admin"))
+        self.assertFalse(should_capture_path("/admin/traffic"))
+        self.assertFalse(should_capture_path("/api/admin"))
+        self.assertFalse(should_capture_path("/api/admin/traffic/logs"))
+        self.assertTrue(should_capture_path("/"))
+        self.assertTrue(should_capture_path("/api/site/courses"))
+        self.assertTrue(should_capture_path("/api/site/auth/login"))
+
+        interfaces = [{
+            "name": "eth0",
+            "network_type": "ethernet",
+            "ipv4": ["192.168.1.1"],
+            "ipv6": [],
+            "is_up": True,
+            "addresses": [{
+                "family": "IPv4", "ip": "192.168.1.1",
+                "netmask": "255.255.255.0", "broadcast": "192.168.1.255",
+            }],
+        }]
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(settings, "database_path", Path(directory) / "test.db"), \
+                    patch.object(settings, "tunnel_mode", "direct"), \
+                    patch.object(settings, "trusted_proxies", set()), \
+                    patch("backend.app.main.get_interfaces", return_value=interfaces), \
+                    patch("backend.app.services.network_inventory.get_interfaces", return_value=interfaces), \
+                    patch("backend.app.main.start_inventory_monitor"), \
+                    patch("backend.app.main.start_connection_monitor"), \
+                    patch("backend.app.main.start_packet_monitor"), \
+                    patch("backend.app.main.start_firewall_drop_monitor"):
+                initialize_database()
+                with TestClient(
+                    ClientAddressOverride(app, "127.0.0.1"),
+                    raise_server_exceptions=False,
+                ) as client:
+                    self.assertEqual(client.get("/api/health").status_code, 200)
+                    self.assertEqual(
+                        client.get("/api/admin/auth/config").status_code, 200
+                    )
+                    self.assertEqual(
+                        client.get("/admin/login", follow_redirects=False).status_code,
+                        200,
+                    )
+                    self.assertEqual(
+                        client.get("/api/public-access/status").status_code, 200
+                    )
+                    self.assertEqual(client.get("/api/site/courses").status_code, 200)
+                with connection() as conn:
+                    paths = [
+                        row["path"] for row in conn.execute(
+                            "SELECT path FROM request_logs ORDER BY id"
+                        ).fetchall()
+                    ]
+                self.assertEqual(paths, ["/api/site/courses"])
+
+    def test_request_logging_skips_binary_and_preserves_streaming_and_downloads(self):
+        from fastapi import FastAPI, Request as FastAPIRequest
+        from fastapi.responses import Response, StreamingResponse
+        from backend.app.services.request_logging import RequestLoggingMiddleware
+
+        mini = FastAPI()
+
+        @mini.get("/download")
+        def download():
+            return Response(
+                content=b"\x89PNG\r\n\x1a\n" + b"\x00" * 64,
+                media_type="image/png",
+            )
+
+        @mini.get("/large")
+        def large():
+            return Response(content="A" * 5000, media_type="text/plain")
+
+        @mini.get("/stream")
+        def stream():
+            return StreamingResponse(
+                iter([b"one-", b"two-", b"three"]), media_type="text/plain"
+            )
+
+        @mini.post("/upload")
+        async def upload(request: FastAPIRequest):
+            body = await request.body()
+            return {"received": len(body)}
+
+        @mini.get("/secret")
+        def secret():
+            return Response(
+                content='{"access_token":"should-hide","password":"also-hide","safe":"visible"}',
+                media_type="application/json",
+            )
+
+        mini.add_middleware(RequestLoggingMiddleware)
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(settings, "database_path", Path(directory) / "test.db"), \
+                    patch.object(settings, "tunnel_mode", "direct"), \
+                    patch.object(settings, "trusted_proxies", set()):
+                initialize_database()
+                with TestClient(mini, raise_server_exceptions=False) as client:
+                    download_response = client.get("/download")
+                    self.assertEqual(
+                        download_response.content,
+                        b"\x89PNG\r\n\x1a\n" + b"\x00" * 64,
+                    )
+                    large_response = client.get("/large")
+                    self.assertEqual(len(large_response.text), 5000)
+                    stream_response = client.get("/stream")
+                    self.assertEqual(stream_response.text, "one-two-three")
+                    upload_body = b"\x00\x01\x02" * 100
+                    upload_response = client.post(
+                        "/upload",
+                        content=upload_body,
+                        headers={"Content-Type": "application/octet-stream"},
+                    )
+                    self.assertEqual(
+                        upload_response.json(), {"received": len(upload_body)}
+                    )
+                    secret_response = client.get("/secret")
+                    self.assertEqual(
+                        secret_response.json()["access_token"], "should-hide"
+                    )
+                with connection() as conn:
+                    rows = [
+                        dict(row) for row in conn.execute(
+                            "SELECT * FROM request_logs ORDER BY id"
+                        ).fetchall()
+                    ]
+                by_path = {row["path"]: row for row in rows}
+                self.assertEqual(len(rows), 5)
+                self.assertEqual(by_path["/download"]["response_body"], "")
+                self.assertEqual(
+                    by_path["/download"]["response_size"],
+                    len(download_response.content),
+                )
+                self.assertEqual(by_path["/large"]["response_size"], 5000)
+                self.assertEqual(
+                    len(by_path["/large"]["response_body"].encode("utf-8")),
+                    4096,
+                )
+                self.assertTrue(by_path["/large"]["response_body_truncated"])
+                self.assertEqual(
+                    by_path["/stream"]["response_body"], "one-two-three"
+                )
+                self.assertEqual(
+                    by_path["/stream"]["response_size"], len("one-two-three")
+                )
+                self.assertEqual(by_path["/upload"]["request_body"], "")
+                self.assertEqual(
+                    by_path["/upload"]["request_size"], len(upload_body)
+                )
+                secret_body = by_path["/secret"]["response_body"]
+                self.assertEqual(secret_body.count("***"), 2)
+                self.assertNotIn("should-hide", secret_body)
+                self.assertNotIn("also-hide", secret_body)
+                self.assertIn("visible", secret_body)
+
+    def test_traffic_logs_api_is_admin_only_and_supports_filters_and_retention(self):
+        interfaces = [{
+            "name": "eth0",
+            "network_type": "ethernet",
+            "ipv4": ["192.168.1.1"],
+            "ipv6": [],
+            "is_up": True,
+            "addresses": [{
+                "family": "IPv4", "ip": "192.168.1.1",
+                "netmask": "255.255.255.0", "broadcast": "192.168.1.255",
+            }],
+        }]
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(settings, "database_path", Path(directory) / "test.db"), \
+                    patch.object(settings, "tunnel_mode", "direct"), \
+                    patch.object(settings, "trusted_proxies", set()), \
+                    patch("backend.app.main.get_interfaces", return_value=interfaces), \
+                    patch("backend.app.services.network_inventory.get_interfaces", return_value=interfaces), \
+                    patch("backend.app.main.start_inventory_monitor"), \
+                    patch("backend.app.main.start_connection_monitor"), \
+                    patch("backend.app.main.start_packet_monitor"), \
+                    patch("backend.app.main.start_firewall_drop_monitor"):
+                initialize_database()
+                add_user(
+                    "traffic-admin",
+                    hash_password("TrafficAdminPassword!"),
+                    "admin",
+                )
+                add_user(
+                    "traffic-learner",
+                    hash_password("TrafficLearnerPassword!"),
+                    "user",
+                )
+                admin_headers = {
+                    "Authorization": f"Bearer {create_access_token('traffic-admin', audience='admin')}"
+                }
+                learner_headers = {
+                    "Authorization": f"Bearer {create_access_token('traffic-learner', audience='site')}"
+                }
+                now = datetime.now(timezone.utc)
+                old_ts = (now - timedelta(days=8)).isoformat(
+                    timespec="milliseconds"
+                ).replace("+00:00", "Z")
+                new_ts = (now - timedelta(minutes=1)).isoformat(
+                    timespec="milliseconds"
+                ).replace("+00:00", "Z")
+
+                def insert(
+                    request_id,
+                    timestamp,
+                    *,
+                    client_ip="203.0.113.10",
+                    method="GET",
+                    path="/api/site/courses",
+                    query="",
+                    status=200,
+                    response_body='{"ok":true}',
+                ):
+                    record_request_log({
+                        "request_id": request_id,
+                        "timestamp_utc": timestamp,
+                        "client_ip": client_ip,
+                        "host": "academy.example",
+                        "method": method,
+                        "path": path,
+                        "query_string": query,
+                        "request_headers": "[]",
+                        "request_body": "",
+                        "body_truncated": 0,
+                        "request_size": 0,
+                        "status_code": status,
+                        "response_time_ms": 12.5,
+                        "response_headers": "[]",
+                        "response_body": response_body,
+                        "response_body_truncated": 0,
+                        "response_size": len(response_body.encode("utf-8")),
+                        "user_agent": "TestAgent/1.0",
+                        "cf_ray": "",
+                        "login_result": "",
+                        "attempted_username": "",
+                    })
+
+                insert("old", old_ts, path="/api/site/old")
+                insert(
+                    "a",
+                    new_ts,
+                    response_body='{"courses":[]}',
+                )
+                insert(
+                    "b",
+                    new_ts,
+                    client_ip="198.51.100.7",
+                    method="POST",
+                    path="/api/site/auth/login",
+                    query="token=***",
+                    status=401,
+                    response_body='{"detail":"Invalid username or password"}',
+                )
+                insert(
+                    "legacy-admin",
+                    new_ts,
+                    path="/api/admin/alerts",
+                )
+                with TestClient(
+                    ClientAddressOverride(app, "127.0.0.1"),
+                    raise_server_exceptions=False,
+                ) as client:
+                    self.assertEqual(
+                        client.get("/api/admin/traffic/logs").status_code, 401
+                    )
+                    self.assertEqual(
+                        client.get(
+                            "/api/admin/traffic/logs", headers=learner_headers
+                        ).status_code,
+                        403,
+                    )
+                    self.assertEqual(
+                        client.get("/api/admin/traffic/stats").status_code, 401
+                    )
+                    response = client.get(
+                        "/api/admin/traffic/logs", headers=admin_headers
+                    )
+                    self.assertEqual(response.status_code, 200)
+                    payload = response.json()
+                    self.assertEqual(
+                        [log["request_id"] for log in payload["logs"]],
+                        ["a", "b"],
+                    )
+                    self.assertEqual(payload["latest_id"], payload["logs"][-1]["id"])
+                    self.assertIsInstance(payload["logs"][0]["request_headers"], list)
+                    self.assertIsInstance(payload["logs"][0]["response_headers"], list)
+                    with connection() as conn:
+                        remaining_ids = {
+                            row["request_id"] for row in conn.execute(
+                                "SELECT request_id FROM request_logs"
+                            ).fetchall()
+                        }
+                    self.assertNotIn("old", remaining_ids)
+
+                    filtered = client.get(
+                        "/api/admin/traffic/logs",
+                        headers=admin_headers,
+                        params={
+                            "ip": "198.51",
+                            "method": "post",
+                            "status": "4xx",
+                            "path": "login",
+                        },
+                    ).json()
+                    self.assertEqual(
+                        [log["request_id"] for log in filtered["logs"]], ["b"]
+                    )
+                    future = (now + timedelta(hours=1)).isoformat().replace(
+                        "+00:00", "Z"
+                    )
+                    ranged = client.get(
+                        "/api/admin/traffic/logs",
+                        headers=admin_headers,
+                        params={"from": new_ts, "to": future},
+                    ).json()
+                    self.assertEqual(
+                        [log["request_id"] for log in ranged["logs"]], ["a", "b"]
+                    )
+                    first_id = ranged["logs"][0]["id"]
+                    incremental = client.get(
+                        "/api/admin/traffic/logs",
+                        headers=admin_headers,
+                        params={"since_id": first_id},
+                    ).json()
+                    self.assertEqual(
+                        [log["request_id"] for log in incremental["logs"]], ["b"]
+                    )
+                    not_found = client.get(
+                        "/api/admin/traffic/logs",
+                        headers=admin_headers,
+                        params={"status": "404"},
+                    ).json()
+                    self.assertEqual(not_found["logs"], [])
+                    self.assertEqual(
+                        client.get(
+                            "/api/admin/traffic/logs",
+                            headers=admin_headers,
+                            params={"status": "oops"},
+                        ).status_code,
+                        400,
+                    )
+                    stats = client.get(
+                        "/api/admin/traffic/stats", headers=admin_headers
+                    )
+                    self.assertEqual(stats.status_code, 200)
+                    self.assertIn("total_flows", stats.json())
+
+    def test_response_body_masking_covers_header_text_and_truncated_json(self):
+        from backend.app.services.request_logging import (
+            sanitize_headers,
+            sanitize_response_body,
+        )
+
+        header_text = sanitize_response_body(
+            b"Authorization: Basic dXNlcjpwYXNz\nCookie: session=abc; theme=dark\nSet-Cookie: id=xyz; HttpOnly\nX-Api-Key: key-123\nsafe line",
+            "text/plain",
+        )
+        self.assertIn("Authorization: ***", header_text)
+        self.assertIn("Cookie: ***", header_text)
+        self.assertIn("Set-Cookie: ***", header_text)
+        self.assertIn("X-Api-Key: ***", header_text)
+        self.assertIn("safe line", header_text)
+        for secret in ("dXNlcjpwYXNz", "abc", "dark", "xyz", "key-123"):
+            self.assertNotIn(secret, header_text)
+
+        truncated = sanitize_response_body(
+            b'{"token":"leak-me","password":"also-leak","note":"visible',
+            "application/json",
+        )
+        self.assertNotIn("leak-me", truncated)
+        self.assertNotIn("also-leak", truncated)
+        self.assertIn("visible", truncated)
+
+        headers = json.loads(sanitize_headers([
+            ("Authorization", "Bearer secret-token"),
+            ("Set-Cookie", "site_access_token=secret-cookie; HttpOnly"),
+            ("Content-Type", "application/json"),
+        ]))
+        safe = {item["name"]: item["value"] for item in headers}
+        self.assertEqual(safe["Authorization"], "***")
+        self.assertEqual(safe["Set-Cookie"], "***")
+        self.assertEqual(safe["Content-Type"], "application/json")
 
     def test_request_logging_error_does_not_break_request(self):
         with tempfile.TemporaryDirectory() as directory:

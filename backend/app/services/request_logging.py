@@ -1,7 +1,10 @@
-"""Common request logging middleware for future attack detection.
+"""Common request logging middleware for the admin traffic viewer.
 
-One sanitized record is saved for every HTTP request. Persistence and parsing
-errors are swallowed so request logging can never break the application.
+Only HTTP traffic between visitors and the academy is captured. Admin pages,
+admin APIs, health checks, and status polling are ignored. Request and response
+headers and bodies are sanitized before storage, bodies are capped at 4096
+bytes, and binary bodies are skipped. Persistence and parsing errors are
+swallowed so request logging can never break the application.
 """
 from datetime import datetime, timezone
 import json
@@ -24,8 +27,14 @@ MAX_PATH_CHARS = 1000
 MAX_USER_AGENT_CHARS = 500
 MAX_CF_RAY_CHARS = 200
 MAX_USERNAME_CHARS = 200
+MAX_HOST_CHARS = 255
+MAX_HEADER_VALUE_CHARS = 2048
+MAX_HEADER_NAME_CHARS = 100
+MAX_HEADERS = 100
 MASK = "***"
 LOGIN_PATHS = frozenset({"/api/site/auth/login", "/api/admin/auth/login"})
+EXCLUDED_PATHS = frozenset({"/api/health", "/api/public-access/status"})
+EXCLUDED_PREFIXES = ("/admin", "/api/admin")
 _SENSITIVE_MARKERS = (
     "password",
     "passwd",
@@ -38,15 +47,46 @@ _SENSITIVE_MARKERS = (
     "authorization",
     "api_key",
     "apikey",
+    "api-key",
     "session",
+    "csrf",
 )
 _SENSITIVE_ASSIGN_RE = re.compile(
     r"(?i)(\b[\w.-]*(?:password|passwd|pwd|token|secret|otp|totp|cookie|"
-    r"authorization|api[_-]?key|session)[\w.-]*\s*[:=]\s*)"
+    r"authorization|api[_-]?key|session|csrf)[\w.-]*[\"']?\s*[:=]\s*)"
     r"(?:\"[^\"]*\"|'[^']*'|[^&;,\s}]+)"
 )
 _BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+")
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b")
+_SENSITIVE_HEADER_LINE_RE = re.compile(
+    r"(?im)^(\s*(?:authorization|proxy-authorization|cookie|set-cookie|"
+    r"x-api-key|api-key|x-auth-token|x-csrf-token|csrf-token)\s*:\s*).*$"
+)
+_TEXTUAL_MEDIA_TYPES = frozenset({
+    "application/json",
+    "application/ld+json",
+    "application/problem+json",
+    "application/xml",
+    "application/javascript",
+    "application/x-javascript",
+    "application/ecmascript",
+    "application/x-www-form-urlencoded",
+    "application/graphql",
+    "application/yaml",
+    "application/x-yaml",
+    "application/csv",
+})
+
+
+def should_capture_path(path: str) -> bool:
+    """Return whether an HTTP path belongs to academy traffic."""
+    candidate = str(path or "")
+    if candidate in EXCLUDED_PATHS:
+        return False
+    for prefix in EXCLUDED_PREFIXES:
+        if candidate == prefix or candidate.startswith(prefix + "/"):
+            return False
+    return True
 
 
 def _scope_headers(scope: dict) -> dict[str, str]:
@@ -56,13 +96,36 @@ def _scope_headers(scope: dict) -> dict[str, str]:
     }
 
 
+def _raw_headers(scope: dict) -> list[tuple[str, str]]:
+    try:
+        return [
+            (key.decode("latin-1"), value.decode("latin-1"))
+            for key, value in scope.get("headers", [])
+        ]
+    except Exception:
+        return []
+
+
+def _raw_header_pairs(raw_headers) -> list[tuple[str, str]]:
+    try:
+        return [
+            (key.decode("latin-1"), value.decode("latin-1"))
+            for key, value in (raw_headers or [])
+        ]
+    except Exception:
+        return []
+
+
 def _is_sensitive_key(key: str) -> bool:
     lowered = (key or "").strip().lower()
     return any(marker in lowered for marker in _SENSITIVE_MARKERS)
 
 
 def _scrub_text(text: str) -> str:
-    scrubbed = _BEARER_RE.sub(f"Bearer {MASK}", text)
+    scrubbed = _SENSITIVE_HEADER_LINE_RE.sub(
+        lambda match: match.group(1) + MASK, text
+    )
+    scrubbed = _BEARER_RE.sub(f"Bearer {MASK}", scrubbed)
     scrubbed = _JWT_RE.sub(MASK, scrubbed)
     return _SENSITIVE_ASSIGN_RE.sub(lambda match: match.group(1) + MASK, scrubbed)
 
@@ -91,6 +154,45 @@ def _mask_pairs(text: str) -> str:
         else:
             masked_parts.append(f"{encoded_key}={quote_plus(_scrub_text(value))}")
     return "&".join(masked_parts)
+
+
+def _truncate_utf8(text: str, max_bytes: int = MAX_BODY_BYTES) -> str:
+    encoded = text.encode("utf-8", errors="ignore")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _is_textual_content_type(content_type: str, default: bool = True) -> bool:
+    media_type = (content_type or "").split(";", 1)[0].strip().lower()
+    if not media_type:
+        return default
+    if media_type.startswith("text/"):
+        return True
+    if media_type in _TEXTUAL_MEDIA_TYPES:
+        return True
+    if media_type.endswith(("+json", "+xml")):
+        return True
+    return False
+
+
+def sanitize_headers(raw_headers) -> str:
+    """Serialize headers as JSON with sensitive values replaced by a mask."""
+    sanitized = []
+    pairs = (
+        raw_headers.items()
+        if isinstance(raw_headers, dict)
+        else (raw_headers or [])
+    )
+    for name, value in list(pairs)[:MAX_HEADERS]:
+        name_text = str(name)[:MAX_HEADER_NAME_CHARS]
+        value_text = str(value)
+        if _is_sensitive_key(name_text):
+            safe_value = MASK
+        else:
+            safe_value = _scrub_text(value_text)[:MAX_HEADER_VALUE_CHARS]
+        sanitized.append({"name": name_text, "value": safe_value})
+    return json.dumps(sanitized, ensure_ascii=False)
 
 
 def sanitize_query_string(raw_query: str | bytes) -> str:
@@ -129,7 +231,7 @@ def sanitize_request_body(
     raw_body: bytes, content_type: str = ""
 ) -> tuple[str, str]:
     """Return (masked_body, attempted_username) for a captured request body."""
-    if not raw_body:
+    if not raw_body or not _is_textual_content_type(content_type, default=True):
         return "", ""
     text = raw_body.decode("utf-8", errors="replace")
     lowered_type = (content_type or "").lower()
@@ -147,14 +249,41 @@ def sanitize_request_body(
                 ensure_ascii=False,
                 separators=(",", ":"),
             )
-            return masked[:MAX_BODY_CHARS], username
+            return _truncate_utf8(masked, MAX_BODY_BYTES), username
 
     if "application/x-www-form-urlencoded" in lowered_type:
         username = _fallback_username(text)
         masked = _mask_pairs(text)
-        return masked[:MAX_BODY_CHARS], username
+        return _truncate_utf8(masked, MAX_BODY_BYTES), username
 
-    return _scrub_text(text)[:MAX_BODY_CHARS], _fallback_username(text)
+    return _truncate_utf8(_scrub_text(text), MAX_BODY_BYTES), _fallback_username(text)
+
+
+def sanitize_response_body(raw_body: bytes, content_type: str = "") -> str:
+    """Return the masked text of a captured response body."""
+    if not raw_body or not _is_textual_content_type(content_type, default=True):
+        return ""
+    text = raw_body.decode("utf-8", errors="replace")
+    lowered_type = (content_type or "").lower()
+    stripped = text.lstrip()
+
+    if "json" in lowered_type or stripped.startswith(("{", "[")):
+        try:
+            payload = json.loads(text)
+        except (TypeError, ValueError):
+            payload = None
+        if payload is not None:
+            masked = json.dumps(
+                _mask_json_value(payload),
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            return _truncate_utf8(masked, MAX_BODY_BYTES)
+
+    if "application/x-www-form-urlencoded" in lowered_type:
+        return _truncate_utf8(_mask_pairs(text), MAX_BODY_BYTES)
+
+    return _truncate_utf8(_scrub_text(text), MAX_BODY_BYTES)
 
 
 def _is_login_path(path: str) -> bool:
@@ -162,13 +291,16 @@ def _is_login_path(path: str) -> bool:
 
 
 class RequestLoggingMiddleware:
-    """Pure ASGI middleware that logs every HTTP request for attack detection."""
+    """Pure ASGI middleware that captures sanitized academy HTTP traffic."""
 
     def __init__(self, application):
         self.application = application
 
     async def __call__(self, scope, receive, send):
         if scope.get("type") != "http":
+            await self.application(scope, receive, send)
+            return
+        if not should_capture_path(scope.get("path", "")):
             await self.application(scope, receive, send)
             return
 
@@ -184,10 +316,18 @@ class RequestLoggingMiddleware:
         except Exception:
             pass
 
+        raw_request_headers = _raw_headers(scope)
         try:
             headers = _scope_headers(scope)
         except Exception:
             headers = {}
+
+        host = (headers.get("host") or headers.get("x-forwarded-host") or "")
+        host = host.split(",", 1)[0].strip()[:MAX_HOST_CHARS]
+        if not host:
+            server = scope.get("server")
+            if server and server[0]:
+                host = str(server[0])[:MAX_HOST_CHARS]
 
         peer = scope.get("client")
         peer_ip = peer[0] if peer else "unknown"
@@ -203,53 +343,98 @@ class RequestLoggingMiddleware:
         except Exception:
             logger.exception("Could not resolve visitor IP for request logging.")
 
+        request_content_type = headers.get("content-type", "")
+        capture_request_body = _is_textual_content_type(
+            request_content_type, default=True
+        )
         captured_body = bytearray()
         body_truncated = False
+        request_size = 0
 
         async def receive_with_body():
-            nonlocal body_truncated
+            nonlocal body_truncated, request_size
             message = await receive()
             try:
                 if message.get("type") == "http.request":
                     chunk = message.get("body") or b""
                     if chunk:
-                        remaining = MAX_BODY_BYTES - len(captured_body)
-                        if remaining > 0:
-                            part = chunk[:remaining]
-                            captured_body.extend(part)
-                            if len(part) < len(chunk):
+                        request_size += len(chunk)
+                        if capture_request_body:
+                            remaining = MAX_BODY_BYTES - len(captured_body)
+                            if remaining > 0:
+                                part = chunk[:remaining]
+                                captured_body.extend(part)
+                                if len(part) < len(chunk):
+                                    body_truncated = True
+                            else:
                                 body_truncated = True
-                        else:
-                            body_truncated = True
             except Exception:
                 pass
             return message
 
         status_code = 500
+        raw_response_headers: list[tuple[str, str]] = []
+        captured_response_body = bytearray()
+        response_body_truncated = False
+        response_size = 0
+        capture_response_body = False
 
-        async def send_with_status(message):
-            nonlocal status_code
+        async def send_with_capture(message):
+            nonlocal status_code, raw_response_headers, response_body_truncated
+            nonlocal response_size, capture_response_body
             try:
-                if message.get("type") == "http.response.start":
+                message_type = message.get("type")
+                if message_type == "http.response.start":
                     status_code = int(message.get("status", 500))
+                    raw_response_headers = _raw_header_pairs(
+                        message.get("headers", [])
+                    )
+                    response_content_type = ""
+                    for name, value in raw_response_headers:
+                        if name.lower() == "content-type":
+                            response_content_type = value
+                            break
+                    capture_response_body = _is_textual_content_type(
+                        response_content_type, default=True
+                    )
+                elif message_type == "http.response.body":
+                    chunk = message.get("body") or b""
+                    if chunk:
+                        response_size += len(chunk)
+                        if capture_response_body:
+                            remaining = MAX_BODY_BYTES - len(captured_response_body)
+                            if remaining > 0:
+                                part = chunk[:remaining]
+                                captured_response_body.extend(part)
+                                if len(part) < len(chunk):
+                                    response_body_truncated = True
+                            else:
+                                response_body_truncated = True
             except Exception:
                 pass
             await send(message)
 
         try:
-            await self.application(scope, receive_with_body, send_with_status)
+            await self.application(scope, receive_with_body, send_with_capture)
         finally:
             try:
                 self._persist(
                     scope=scope,
+                    raw_request_headers=raw_request_headers,
                     headers=headers,
+                    host=host,
                     client_ip=client_ip,
                     request_id=request_id,
                     timestamp_utc=timestamp_utc,
                     started=started,
-                    raw_body=bytes(captured_body),
-                    body_truncated=body_truncated,
+                    raw_request_body=bytes(captured_body),
+                    request_body_truncated=body_truncated,
+                    request_size=request_size,
                     status_code=status_code,
+                    raw_response_headers=raw_response_headers,
+                    raw_response_body=bytes(captured_response_body),
+                    response_body_truncated=response_body_truncated,
+                    response_size=response_size,
                 )
             except Exception:
                 logger.exception(
@@ -261,21 +446,37 @@ class RequestLoggingMiddleware:
     def _persist(
         *,
         scope: dict,
+        raw_request_headers: list[tuple[str, str]],
         headers: dict[str, str],
+        host: str,
         client_ip: str,
         request_id: str,
         timestamp_utc: str,
         started: float,
-        raw_body: bytes,
-        body_truncated: bool,
+        raw_request_body: bytes,
+        request_body_truncated: bool,
+        request_size: int,
         status_code: int,
+        raw_response_headers: list[tuple[str, str]],
+        raw_response_body: bytes,
+        response_body_truncated: bool,
+        response_size: int,
     ) -> None:
         method = str(scope.get("method", ""))
         path = str(scope.get("path", ""))
         raw_query = scope.get("query_string", b"")
         masked_query = sanitize_query_string(raw_query)
+        request_content_type = headers.get("content-type", "")
         masked_body, username = sanitize_request_body(
-            raw_body, headers.get("content-type", "")
+            raw_request_body, request_content_type
+        )
+        response_content_type = ""
+        for name, value in raw_response_headers:
+            if name.lower() == "content-type":
+                response_content_type = value
+                break
+        masked_response_body = sanitize_response_body(
+            raw_response_body, response_content_type
         )
         login_result = ""
         attempted_username = ""
@@ -287,13 +488,20 @@ class RequestLoggingMiddleware:
             "request_id": request_id,
             "timestamp_utc": timestamp_utc,
             "client_ip": client_ip[:100],
+            "host": host[:MAX_HOST_CHARS],
             "method": method[:16],
             "path": path[:MAX_PATH_CHARS],
             "query_string": masked_query,
+            "request_headers": sanitize_headers(raw_request_headers),
             "request_body": masked_body,
-            "body_truncated": int(body_truncated),
+            "body_truncated": int(request_body_truncated),
+            "request_size": int(request_size),
             "status_code": int(status_code),
             "response_time_ms": round(response_time_ms, 3),
+            "response_headers": sanitize_headers(raw_response_headers),
+            "response_body": masked_response_body,
+            "response_body_truncated": int(response_body_truncated),
+            "response_size": int(response_size),
             "user_agent": headers.get("user-agent", "")[:MAX_USER_AGENT_CHARS],
             "cf_ray": headers.get("cf-ray", "")[:MAX_CF_RAY_CHARS],
             "login_result": login_result,

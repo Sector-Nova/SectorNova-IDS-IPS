@@ -36,6 +36,7 @@ from backend.app.db.database import (
     initialize_database,
     is_ip_blocked,
     is_ip_whitelisted,
+    prune_request_logs,
 )
 from backend.app.services.access_analyzer import analyze_access_event
 from backend.app.services.connection_monitor import (
@@ -400,6 +401,7 @@ app.include_router(system.public_router)
 def startup() -> None:
     global started_at, lan_ip
     initialize_database()
+    prune_request_logs()
     started_at = time.monotonic()
     start_inventory_monitor()
     lan_ip = print_startup_banner(settings.port)

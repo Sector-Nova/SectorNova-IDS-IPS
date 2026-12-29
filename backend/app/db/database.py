@@ -1,4 +1,5 @@
 """SQLite persistence for local users and prevention records."""
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sqlite3
 import json
@@ -7,6 +8,9 @@ from contextlib import contextmanager
 from typing import Iterator
 
 from backend.app.core.config import settings
+
+REQUEST_LOG_RETENTION_DAYS = 7
+_request_log_prune_throttle = 0.0
 
 
 def _db_path() -> Path:
@@ -111,13 +115,20 @@ def initialize_database() -> None:
                 request_id TEXT NOT NULL UNIQUE,
                 timestamp_utc TEXT NOT NULL,
                 client_ip TEXT NOT NULL,
+                host TEXT NOT NULL DEFAULT '',
                 method TEXT NOT NULL,
                 path TEXT NOT NULL,
                 query_string TEXT NOT NULL DEFAULT '',
+                request_headers TEXT NOT NULL DEFAULT '[]',
                 request_body TEXT NOT NULL DEFAULT '',
                 body_truncated INTEGER NOT NULL DEFAULT 0,
+                request_size INTEGER NOT NULL DEFAULT 0,
                 status_code INTEGER NOT NULL,
                 response_time_ms REAL NOT NULL,
+                response_headers TEXT NOT NULL DEFAULT '[]',
+                response_body TEXT NOT NULL DEFAULT '',
+                response_body_truncated INTEGER NOT NULL DEFAULT 0,
+                response_size INTEGER NOT NULL DEFAULT 0,
                 user_agent TEXT NOT NULL DEFAULT '',
                 cf_ray TEXT NOT NULL DEFAULT '',
                 login_result TEXT NOT NULL DEFAULT '',
@@ -187,6 +198,7 @@ def initialize_database() -> None:
         )
         _migrate_users(conn)
         _migrate_access_logs(conn)
+        _migrate_request_logs(conn)
         _migrate_visitor_events(conn)
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_visitor_events_device_time "
@@ -248,6 +260,22 @@ def _migrate_access_logs(conn: sqlite3.Connection) -> None:
     for column, definition in additions.items():
         if column not in columns:
             conn.execute(f"ALTER TABLE access_logs ADD COLUMN {column} {definition}")
+
+
+def _migrate_request_logs(conn: sqlite3.Connection) -> None:
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(request_logs)")}
+    additions = {
+        "host": "TEXT NOT NULL DEFAULT ''",
+        "request_headers": "TEXT NOT NULL DEFAULT '[]'",
+        "request_size": "INTEGER NOT NULL DEFAULT 0",
+        "response_headers": "TEXT NOT NULL DEFAULT '[]'",
+        "response_body": "TEXT NOT NULL DEFAULT ''",
+        "response_body_truncated": "INTEGER NOT NULL DEFAULT 0",
+        "response_size": "INTEGER NOT NULL DEFAULT 0",
+    }
+    for column, definition in additions.items():
+        if column not in columns:
+            conn.execute(f"ALTER TABLE request_logs ADD COLUMN {column} {definition}")
 
 
 def _migrate_visitor_events(conn: sqlite3.Connection) -> None:
@@ -575,23 +603,43 @@ def record_access_log(event: dict) -> int:
 
 
 def record_request_log(record: dict) -> int:
+    global _request_log_prune_throttle
+    now_monotonic = time.monotonic()
+    if (
+        _request_log_prune_throttle == 0.0
+        or now_monotonic - _request_log_prune_throttle >= 3600
+    ):
+        _request_log_prune_throttle = now_monotonic
+        try:
+            prune_request_logs()
+        except sqlite3.Error:
+            pass
     with connection() as conn:
         cursor = conn.execute(
-            "INSERT INTO request_logs (request_id, timestamp_utc, client_ip, "
-            "method, path, query_string, request_body, body_truncated, "
-            "status_code, response_time_ms, user_agent, cf_ray, login_result, "
-            "attempted_username) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO request_logs (request_id, timestamp_utc, client_ip, host, "
+            "method, path, query_string, request_headers, request_body, "
+            "body_truncated, request_size, status_code, response_time_ms, "
+            "response_headers, response_body, response_body_truncated, "
+            "response_size, user_agent, cf_ray, login_result, attempted_username) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 record["request_id"],
                 record["timestamp_utc"],
                 record["client_ip"],
+                record.get("host", ""),
                 record["method"],
                 record["path"],
                 record.get("query_string", ""),
+                record.get("request_headers", "[]"),
                 record.get("request_body", ""),
                 int(record.get("body_truncated", 0)),
+                int(record.get("request_size", 0)),
                 int(record["status_code"]),
                 float(record["response_time_ms"]),
+                record.get("response_headers", "[]"),
+                record.get("response_body", ""),
+                int(record.get("response_body_truncated", 0)),
+                int(record.get("response_size", 0)),
                 record.get("user_agent", ""),
                 record.get("cf_ray", ""),
                 record.get("login_result", ""),
@@ -599,6 +647,87 @@ def record_request_log(record: dict) -> int:
             ),
         )
         return int(cursor.lastrowid)
+
+
+def prune_request_logs(
+    retention_days: int = REQUEST_LOG_RETENTION_DAYS,
+    now: datetime | None = None,
+) -> int:
+    """Delete HTTP traffic records older than the retention window."""
+    reference = now or datetime.now(timezone.utc)
+    if reference.tzinfo is None:
+        reference = reference.replace(tzinfo=timezone.utc)
+    cutoff = (
+        (reference.astimezone(timezone.utc) - timedelta(days=retention_days))
+        .isoformat(timespec="milliseconds")
+        .replace("+00:00", "Z")
+    )
+    with connection() as conn:
+        cursor = conn.execute(
+            "DELETE FROM request_logs WHERE timestamp_utc < ?", (cutoff,)
+        )
+        return cursor.rowcount
+
+
+def list_request_logs(
+    *,
+    ip: str = "",
+    method: str = "",
+    status: str = "",
+    path: str = "",
+    time_from: str = "",
+    time_to: str = "",
+    since_id: int | None = None,
+    limit: int = 300,
+) -> list[dict]:
+    """Return academy traffic records ordered oldest-to-newest."""
+    clauses = [
+        "NOT (path = '/admin' OR path LIKE '/admin/%' "
+        "OR path = '/api/admin' OR path LIKE '/api/admin/%' "
+        "OR path IN ('/api/health', '/api/public-access/status'))"
+    ]
+    params: list = []
+    if ip:
+        clauses.append("client_ip LIKE ?")
+        params.append(f"%{ip}%")
+    if method:
+        clauses.append("UPPER(method) = ?")
+        params.append(method.upper())
+    if status:
+        lowered = status.lower()
+        if len(lowered) == 3 and lowered[1:] == "xx" and lowered[0] in "12345":
+            start = int(lowered[0]) * 100
+            clauses.append("status_code BETWEEN ? AND ?")
+            params.extend([start, start + 99])
+        else:
+            clauses.append("status_code = ?")
+            params.append(int(lowered))
+    if path:
+        clauses.append("(path LIKE ? OR query_string LIKE ?)")
+        params.extend([f"%{path}%", f"%{path}%"])
+    if time_from:
+        clauses.append("timestamp_utc >= ?")
+        params.append(time_from)
+    if time_to:
+        clauses.append("timestamp_utc <= ?")
+        params.append(time_to)
+    where = " AND ".join(clauses)
+    with connection() as conn:
+        if since_id is not None:
+            sql = (
+                f"SELECT * FROM request_logs WHERE id > ? AND {where} "
+                "ORDER BY id ASC LIMIT ?"
+            )
+            rows = conn.execute(
+                sql, [int(since_id), *params, int(limit)]
+            ).fetchall()
+        else:
+            sql = (
+                "SELECT * FROM (SELECT * FROM request_logs "
+                f"WHERE {where} ORDER BY id DESC LIMIT ?) ORDER BY id ASC"
+            )
+            rows = conn.execute(sql, [*params, int(limit)]).fetchall()
+    return [dict(row) for row in rows]
 
 
 def record_visitor_event(event: dict) -> bool:
