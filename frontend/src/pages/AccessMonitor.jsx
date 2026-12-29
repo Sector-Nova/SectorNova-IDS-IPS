@@ -29,6 +29,33 @@ const VIA_LABELS = {
 };
 
 const NOT_AVAILABLE = "Not available";
+const CLOUDFLARE_TUNNEL_LABEL = "Cloudflare Tunnel";
+const LOCAL_HOP_LABEL = "Local hop (cloudflared to app)";
+
+function isCloudflareTunnel(viaTunnel) {
+  return String(viaTunnel || "").toLowerCase() === "cloudflare";
+}
+
+function displayInterfaceLabel(viaTunnel, interfaceName) {
+  if (isCloudflareTunnel(viaTunnel)) return CLOUDFLARE_TUNNEL_LABEL;
+  return interfaceName || "—";
+}
+
+function displayInterfaceList(viaTunnel, interfacesSeenOn) {
+  if (isCloudflareTunnel(viaTunnel)) return CLOUDFLARE_TUNNEL_LABEL;
+  const values = Array.from(new Set(
+    (Array.isArray(interfacesSeenOn) ? interfacesSeenOn : []).filter(Boolean),
+  ));
+  return values.join(", ") || "—";
+}
+
+function displayDestination(event) {
+  if (!event) return "—";
+  if (isCloudflareTunnel(event.via_tunnel)) {
+    return event.tunnel_hostname || "Unknown";
+  }
+  return event.dest_ip || event.last_dest_ip || "—";
+}
 
 function firstCapturedValue(values) {
   for (const value of values) {
@@ -85,7 +112,7 @@ function stripPortDetails(details) {
 
 function ActivityDetail({ event, onClose }) {
   const ports = activityPorts(event);
-  const cloudflare = event.via_tunnel === "cloudflare";
+  const cloudflare = isCloudflareTunnel(event.via_tunnel);
   const sourceLabel = cloudflare
     ? "Source port (local cloudflared connection)"
     : "Source port";
@@ -109,9 +136,21 @@ function ActivityDetail({ event, onClose }) {
         <h2>{event.layer || "Activity"}</h2>
         <p>Time: {timestamp} · Layer: {event.layer || NOT_AVAILABLE}</p>
         <p>Request: <b>{event.method || NOT_AVAILABLE}</b> <span className="mono">{event.path || "—"}</span> · Status: <b>{event.status_code ?? NOT_AVAILABLE}</b></p>
-        <p>Source IP: <span className="mono">{event.client_ip || NOT_AVAILABLE}</span> · Peer: <span className="mono">{event.peer_ip || NOT_AVAILABLE}</span></p>
-        <p>Destination IP: <span className="mono">{event.dest_ip || NOT_AVAILABLE}</span></p>
-        <p>Interface: {event.interface_name || "unknown"} · Network: {NETWORK_LABELS[event.network_type] || event.network_type || NOT_AVAILABLE}</p>
+        {cloudflare ? <>
+          <p>Source IP: <span className="mono">{event.client_ip || NOT_AVAILABLE}</span></p>
+          <p>Destination: <span className="mono">{event.tunnel_hostname || "Unknown"}</span></p>
+          <p>Interface: {CLOUDFLARE_TUNNEL_LABEL} · Network: {NETWORK_LABELS[event.network_type] || event.network_type || NOT_AVAILABLE}</p>
+          <h3>{LOCAL_HOP_LABEL}</h3>
+          <div className="access-port-details">
+            <div><span>Peer</span><b className="mono">{event.peer_ip || NOT_AVAILABLE}</b></div>
+            <div><span>Destination IP</span><b className="mono">{event.dest_ip || NOT_AVAILABLE}</b></div>
+            <div><span>Interface</span><b>{event.interface_name || "unknown"}</b></div>
+          </div>
+        </> : <>
+          <p>Source IP: <span className="mono">{event.client_ip || NOT_AVAILABLE}</span> · Peer: <span className="mono">{event.peer_ip || NOT_AVAILABLE}</span></p>
+          <p>Destination IP: <span className="mono">{event.dest_ip || NOT_AVAILABLE}</span></p>
+          <p>Interface: {event.interface_name || "unknown"} · Network: {NETWORK_LABELS[event.network_type] || event.network_type || NOT_AVAILABLE}</p>
+        </>}
         {cloudflare && <p className="access-port-note">These socket ports belong to the local cloudflared connection on this host, not the visitor&apos;s connection.</p>}
         <h3>Ports</h3>
         <div className="access-port-details">
@@ -354,7 +393,9 @@ export default function AccessMonitor() {
     const activityText = (visitor.activities || [])
       .map((activity) => `${activity.method} ${activity.path}`)
       .join(" ");
-    return `${visitor.client_ip} ${(visitor.ip_addresses || []).join(" ")} ${visitor.device_id || ""} ${visitor.via_tunnel} ${visitor.country || ""} ${visitor.interfaces_seen_on.join(" ")} ${visitor.network_type} ${activityText}`
+    const interfaceLabel = displayInterfaceList(visitor.via_tunnel, visitor.interfaces_seen_on);
+    const destinationLabel = displayDestination(visitor);
+    return `${visitor.client_ip} ${(visitor.ip_addresses || []).join(" ")} ${visitor.device_id || ""} ${visitor.via_tunnel} ${visitor.country || ""} ${visitor.interfaces_seen_on.join(" ")} ${interfaceLabel} ${destinationLabel} ${visitor.tunnel_hostname || ""} ${visitor.network_type} ${activityText}`
       .toLowerCase().includes(search.toLowerCase());
   }), [visitors, search]);
   const pageCount = Math.max(1, Math.ceil(filtered.length / pageSize));
@@ -414,7 +455,7 @@ export default function AccessMonitor() {
         <select aria-label="Tunnel activity scope" value={filters.tunnel_scope} onChange={(event) => updateFilter("tunnel_scope", event.target.value)}><option value="current">Current access</option><option value="history">History — older tunnel links</option></select>
         <select aria-label="Tunnel filter" value={filters.via_tunnel} onChange={(event) => updateFilter("via_tunnel", event.target.value)}><option value="">All access paths</option><option value="direct">Direct</option><option value="cloudflare">Cloudflare</option><option value="ngrok">ngrok</option><option value="tailscale">Tailscale</option></select>
         <select aria-label="Network type filter" value={filters.network_type} onChange={(event) => updateFilter("network_type", event.target.value)}><option value="">All network types</option><option value="lan">Same network</option><option value="other-subnet">Different network</option><option value="vm-nat">NAT</option><option value="vpn">VPN</option><option value="docker">Docker</option>{Object.entries(NETWORK_LABELS).filter(([key]) => !["lan", "other-subnet", "vm-nat", "vpn", "docker"].includes(key)).map(([key, label]) => <option value={key} key={key}>{label}</option>)}</select>
-        <select aria-label="Interface filter" value={filters.interface} onChange={(event) => updateFilter("interface", event.target.value)}><option value="">All interfaces</option>{interfaces.map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}</select>
+        <select aria-label="Interface filter" value={filters.interface} onChange={(event) => updateFilter("interface", event.target.value)}><option value="">All interfaces</option>{interfaces.map((item) => <option key={item.name} value={item.name}>{item.network_type === "loopback" ? CLOUDFLARE_TUNNEL_LABEL : item.name}</option>)}</select>
         <select aria-label="IP version filter" value={filters.ip_version} onChange={(event) => updateFilter("ip_version", event.target.value)}><option value="">IPv4 + IPv6</option><option value="4">IPv4</option><option value="6">IPv6</option></select>
         <select aria-label="Status filter" value={filters.status} onChange={(event) => updateFilter("status", event.target.value)}><option value="">All statuses</option><option value="allowed">Allowed</option><option value="suspicious">Suspicious</option><option value="blocked">Blocked</option></select>
         <select aria-label="Time range filter" value={filters.hours} onChange={(event) => updateFilter("hours", event.target.value)}><option value="1">Last hour</option><option value="24">Last 24 hours</option><option value="168">Last 7 days</option><option value="">All time</option></select>
@@ -424,13 +465,15 @@ export default function AccessMonitor() {
           const activities = visitor.activities || [];
           const lastActivity = activities[0]?.timestamp ?? visitor.last_seen;
           const visitorKey = visitor.visitor_key || visitor.device_id || visitor.client_ip;
+          const interfaceLabel = displayInterfaceList(visitor.via_tunnel, visitor.interfaces_seen_on);
+          const destinationLabel = displayDestination(visitor);
           return <tr key={visitorKey} className={`access-click-row access-${visitor.status}`} onClick={() => openVisitor(visitor)}>
           <td><button className="access-ip-button mono" title={visitor.client_ip} onClick={(event) => { event.stopPropagation(); openVisitor(visitor); }}>{visitor.client_ip}</button><span className="access-layer-list">{visitor.layers_seen.map((layer) => <span className="access-layer-badge" key={layer}>{layer}</span>)}</span></td>
           <td className="access-activities-cell">{activities.length ? <><b className="access-activity-count">{visitor.total_requests} {visitor.total_requests === 1 ? "request" : "requests"}</b><small className="access-subline" title={time(lastActivity)}>Last {time(lastActivity)}</small></> : <span className="muted">No device activity yet</span>}</td>
           <td><span className={`access-network-badge via-${visitor.via_tunnel || "direct"}`}>{visitor.via_tunnel === "direct" && visitor.network_type === "lan" ? "Direct LAN" : VIA_LABELS[visitor.via_tunnel] || "Direct"}</span>{visitor.tunnel_hostname && <small className="access-subline">{visitor.tunnel_hostname}</small>}</td>
           <td>{visitor.country || "—"}</td>
           <td><span className={`access-network-badge network-${visitor.network_type}`}>{NETWORK_LABELS[visitor.network_type] || visitor.network_type}</span>{visitor.ip_version === 6 && <span className="access-network-badge">IPv6</span>}{visitor.behind_nat ? <small className="access-hidden-ip">Real device IP hidden by NAT. Use Bridged/Host-Only or a routed network.</small> : null}</td>
-          <td>{visitor.interfaces_seen_on.join(", ") || "—"}</td><td className="access-user-agent" title={visitor.user_agents.join("\n")}>{visitor.user_agents[0] || "—"}{visitor.user_agents.length > 1 ? ` (+${visitor.user_agents.length - 1} more)` : ""}</td><td className="mono">{visitor.last_dest_ip || "—"}</td>
+          <td>{interfaceLabel}</td><td className="access-user-agent" title={visitor.user_agents.join("\n")}>{visitor.user_agents[0] || "—"}{visitor.user_agents.length > 1 ? ` (+${visitor.user_agents.length - 1} more)` : ""}</td><td className="mono">{destinationLabel}</td>
           <td>{time(visitor.first_seen)}<small className="access-subline">{time(visitor.last_seen)}</small></td>
           <td>{visitor.total_requests}</td><td>{visitor.packets + visitor.tcp_connections}</td><td>{visitor.failed_logins}</td>
           <td><span className={`severity ${visitor.status === "blocked" ? "high" : visitor.status === "suspicious" ? "high" : "low"}`}>{visitor.status}</span><small className="access-subline">Risk {visitor.risk_score}</small></td>
@@ -442,11 +485,11 @@ export default function AccessMonitor() {
     <section className="panel access-monitor-panel">
       <div className="section-heading"><div><div className="eyebrow">NON-HTTP ACTIVITY</div><h2>Connection attempts that never sent HTTP</h2></div></div>
       <div className="table-wrap"><table className="access-visitors-table"><thead><tr><th>TIME</th><th>SOURCE IP</th><th>NETWORK</th><th>LAYER</th><th>DESTINATION</th><th>INTERFACE</th><th>DETAILS</th></tr></thead><tbody>
-        {activity.map((event) => <tr key={event.id} className="access-click-row access-activity-row" tabIndex={0} onClick={() => openActivity(event)} onKeyDown={(keyEvent) => { if (keyEvent.key === "Enter" || keyEvent.key === " ") { keyEvent.preventDefault(); openActivity(event); } }}><td>{time(event.timestamp)}</td><td className="mono">{event.client_ip}</td><td><span className={`access-network-badge network-${event.network_type}`}>{NETWORK_LABELS[event.network_type] || event.network_type}</span></td><td>{event.layer}</td><td className="mono">{event.dest_ip || "—"}</td><td>{event.interface_name || "unknown"}</td><td className="access-activity-detail" title={stripPortDetails(event.details)}>{stripPortDetails(event.details)}</td></tr>)}
+        {activity.map((event) => <tr key={event.id} className="access-click-row access-activity-row" tabIndex={0} onClick={() => openActivity(event)} onKeyDown={(keyEvent) => { if (keyEvent.key === "Enter" || keyEvent.key === " ") { keyEvent.preventDefault(); openActivity(event); } }}><td>{time(event.timestamp)}</td><td className="mono">{event.client_ip}</td><td><span className={`access-network-badge network-${event.network_type}`}>{NETWORK_LABELS[event.network_type] || event.network_type}</span></td><td>{event.layer}</td><td className="mono">{displayDestination(event)}</td><td>{displayInterfaceLabel(event.via_tunnel, event.interface_name)}</td><td className="access-activity-detail" title={stripPortDetails(event.details)}>{stripPortDetails(event.details)}</td></tr>)}
       </tbody></table>{!activity.length && <div className="empty">No non-HTTP connection attempts have been observed.</div>}</div>
     </section>
     {selectedVisitorKey && createPortal(<div className="access-drawer-backdrop" onClick={closeVisitor}><aside className="access-drawer" role="dialog" aria-modal="true" aria-label="Visitor timeline" onClick={(event) => event.stopPropagation()}><button className="access-close" onClick={closeVisitor} aria-label="Close visitor timeline">×</button><div className="eyebrow">VISITOR TIMELINE</div><h2 className="mono">{detail?.client_ip || selectedVisitorLabel || selectedVisitorKey}</h2>
-      {detail ? <><div className="access-device-addresses"><p><span>IPv4</span><b className="mono">{(detail.ipv4_addresses || []).join(", ") || "—"}</b></p><p><span>IPv6</span><b className="mono">{(detail.ipv6_addresses || []).join(", ") || "—"}</b></p></div><p>Status: <b>{detail.status}</b> · Risk: <b>{detail.risk_score}</b> · Network: {NETWORK_LABELS[detail.network_type] || detail.network_type}</p><p>Via: {VIA_LABELS[detail.via_tunnel] || "Direct"} · Country: {detail.country || "not available"} · Peer: <span className="mono">{detail.last_peer_ip}</span></p>{detail.behind_nat && <p className="access-nat-warning">{detail.unknown_source_note}</p>}<p>Interface(s): {detail.interfaces_seen_on.join(", ") || "unknown"}</p><p>Reverse DNS: {detail.reverse_dns || "not resolved"} · Source MAC: {detail.source_mac || "not in ARP cache"}</p><div className="access-drawer-actions"><button className="quiet-button" onClick={() => addAction("/api/admin/prevention/blocked", "Block")}>Block IP</button><button className="secondary-button" onClick={() => addAction("/api/admin/access/whitelist", "Whitelist")}>Whitelist IP</button></div>
+      {detail ? <><div className="access-device-addresses"><p><span>IPv4</span><b className="mono">{(detail.ipv4_addresses || []).join(", ") || "—"}</b></p><p><span>IPv6</span><b className="mono">{(detail.ipv6_addresses || []).join(", ") || "—"}</b></p></div><p>Status: <b>{detail.status}</b> · Risk: <b>{detail.risk_score}</b> · Network: {NETWORK_LABELS[detail.network_type] || detail.network_type}</p><p>Via: {VIA_LABELS[detail.via_tunnel] || "Direct"} · Country: {detail.country || "not available"}{!isCloudflareTunnel(detail.via_tunnel) && <> · Peer: <span className="mono">{detail.last_peer_ip}</span></>}</p>{detail.behind_nat && <p className="access-nat-warning">{detail.unknown_source_note}</p>}{isCloudflareTunnel(detail.via_tunnel) ? <><p>Interface: {CLOUDFLARE_TUNNEL_LABEL} · Destination: <span className="mono">{detail.tunnel_hostname || "Unknown"}</span></p><h3>{LOCAL_HOP_LABEL}</h3><p>Peer: <span className="mono">{detail.last_peer_ip || NOT_AVAILABLE}</span> · Destination IP: <span className="mono">{detail.last_dest_ip || NOT_AVAILABLE}</span></p><p>Interface: {(detail.interfaces_seen_on || []).join(", ") || "unknown"}</p></> : <p>Interface(s): {detail.interfaces_seen_on.join(", ") || "unknown"}</p>}<p>Reverse DNS: {detail.reverse_dns || "not resolved"} · Source MAC: {detail.source_mac || "not in ARP cache"}</p><div className="access-drawer-actions"><button className="quiet-button" onClick={() => addAction("/api/admin/prevention/blocked", "Block")}>Block IP</button><button className="secondary-button" onClick={() => addAction("/api/admin/access/whitelist", "Whitelist")}>Whitelist IP</button></div>
         <h3>Matching alerts</h3>{detail.alerts.map((alert) => <p key={alert.id} className="access-drawer-alert">{alert.message}</p>)}{!detail.alerts.length && <p className="muted">No matching alerts.</p>}
         <h3>Academy activities</h3>{detail.timeline.length ? <div className="access-activity-table-wrap"><table className="access-activity-table"><thead><tr><th>TIME</th><th>METHOD</th><th>PAGE</th><th>STATUS</th></tr></thead><tbody>{detail.timeline.map((event) => <tr key={event.id} className="access-activity-timeline-row" tabIndex={0} title={`${event.client_ip || "—"} · Open activity details`} onClick={(clickEvent) => { clickEvent.stopPropagation(); openActivity(event); }} onKeyDown={(keyEvent) => { if (keyEvent.key === "Enter" || keyEvent.key === " ") { keyEvent.preventDefault(); openActivity(event); } }}><td>{time(event.timestamp)}</td><td><b>{event.method || "—"}</b></td><td className="mono">{event.path || "—"}</td><td>{event.status_code ?? "—"}</td></tr>)}</tbody></table></div> : <p className="muted">No device activity yet</p>}
       </> : <p>Loading visitor history…</p>}</aside></div>, document.body)}

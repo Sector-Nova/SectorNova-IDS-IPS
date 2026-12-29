@@ -624,9 +624,13 @@ def stats_by_network(
             scope_params,
         ).fetchall()
         interface_rows = conn.execute(
-            f"SELECT client_ip, interface_name, COUNT(*) AS requests "
+            "SELECT client_ip, "
+            "CASE WHEN via_tunnel = 'cloudflare' THEN 'Cloudflare Tunnel' "
+            "ELSE interface_name END AS interface_name, "
+            "COUNT(*) AS requests "
             f"FROM visitor_events WHERE {ACADEMY_HTTP_FILTER} AND {scope_clause} "
-            "GROUP BY client_ip, interface_name",
+            "GROUP BY client_ip, CASE WHEN via_tunnel = 'cloudflare' "
+            "THEN 'Cloudflare Tunnel' ELSE interface_name END",
             scope_params,
         ).fetchall()
     for row in network_rows:

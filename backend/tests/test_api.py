@@ -655,6 +655,17 @@ class StarterTests(unittest.TestCase):
                     listed = {row["client_ip"]: row for row in listing.json()}
                     self.assertEqual(listed["203.0.113.9"]["via_tunnel"], "cloudflare")
                     self.assertNotIn("127.0.0.1", listed)
+                    stats = admin_client.get(
+                        "/api/admin/access/stats-by-network",
+                        headers={"Authorization": f"Bearer {token}"},
+                    )
+                    self.assertEqual(stats.status_code, 200)
+                    interface_stats = {
+                        row["interface_name"]: row["requests"]
+                        for row in stats.json()["requests_by_interface"]
+                    }
+                    self.assertIn("Cloudflare Tunnel", interface_stats)
+                    self.assertNotIn("Loopback Pseudo-Interface 1", interface_stats)
                     self.assertEqual(
                         admin_client.get("/admin", follow_redirects=False).status_code,
                         303,
