@@ -7,6 +7,7 @@ bytes, and binary bodies are skipped. Persistence and parsing errors are
 swallowed so request logging can never break the application.
 """
 from datetime import datetime, timezone
+import ipaddress
 import json
 import logging
 import re
@@ -16,6 +17,7 @@ from urllib.parse import parse_qsl, quote_plus
 
 from backend.app.core.config import settings
 from backend.app.db.database import record_request_log
+from backend.app.services.network_inventory import should_ignore_visitor_ip
 from backend.app.utils.client_ip import resolve_client_identity
 
 logger = logging.getLogger(__name__)
@@ -33,8 +35,17 @@ MAX_HEADER_NAME_CHARS = 100
 MAX_HEADERS = 100
 MASK = "***"
 LOGIN_PATHS = frozenset({"/api/site/auth/login", "/api/admin/auth/login"})
-EXCLUDED_PATHS = frozenset({"/api/health", "/api/public-access/status"})
-EXCLUDED_PREFIXES = ("/admin", "/api/admin")
+EXCLUDED_PATHS = frozenset({
+    "/api/health",
+    "/api/public-access/status",
+    "/api/whoami-debug",
+    "/openapi.json",
+    "/docs",
+    "/redoc",
+    "/favicon.ico",
+    "/favicon.svg",
+})
+EXCLUDED_PREFIXES = ("/admin", "/api/admin", "/docs", "/redoc")
 _SENSITIVE_MARKERS = (
     "password",
     "passwd",
@@ -43,6 +54,9 @@ _SENSITIVE_MARKERS = (
     "secret",
     "otp",
     "totp",
+    "one_time",
+    "verification",
+    "passcode",
     "cookie",
     "authorization",
     "api_key",
@@ -52,8 +66,9 @@ _SENSITIVE_MARKERS = (
     "csrf",
 )
 _SENSITIVE_ASSIGN_RE = re.compile(
-    r"(?i)(\b[\w.-]*(?:password|passwd|pwd|token|secret|otp|totp|cookie|"
-    r"authorization|api[_-]?key|session|csrf)[\w.-]*[\"']?\s*[:=]\s*)"
+    r"(?i)(\b[\w.-]*(?:password|passwd|pwd|token|secret|otp|totp|"
+    r"one[_-]?time|verification|passcode|cookie|authorization|"
+    r"api[_-]?key|session|csrf)[\w.-]*[\"']?\s*[:=]\s*)"
     r"(?:\"[^\"]*\"|'[^']*'|[^&;,\s}]+)"
 )
 _BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+")
@@ -86,7 +101,29 @@ def should_capture_path(path: str) -> bool:
     for prefix in EXCLUDED_PREFIXES:
         if candidate == prefix or candidate.startswith(prefix + "/"):
             return False
+    if candidate.startswith("/api"):
+        return candidate == "/api/site" or candidate.startswith("/api/site/")
     return True
+
+
+def should_capture_client(client_ip: str) -> bool:
+    """Return whether the client is a device rather than a localhost/self check."""
+    candidate = str(client_ip or "").strip()
+    try:
+        parsed = ipaddress.ip_address(candidate)
+    except ValueError:
+        return False
+    if (
+        parsed.is_unspecified
+        or parsed.is_loopback
+        or parsed.is_link_local
+        or parsed.is_multicast
+    ):
+        return False
+    try:
+        return not should_ignore_visitor_ip(candidate)
+    except Exception:
+        return True
 
 
 def _scope_headers(scope: dict) -> dict[str, str]:
@@ -342,6 +379,10 @@ class RequestLoggingMiddleware:
             client_ip = identity.client_ip
         except Exception:
             logger.exception("Could not resolve visitor IP for request logging.")
+
+        if not should_capture_client(client_ip):
+            await self.application(scope, receive, send)
+            return
 
         request_content_type = headers.get("content-type", "")
         capture_request_body = _is_textual_content_type(

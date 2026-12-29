@@ -9,6 +9,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from backend.app.api.alerts import load_alerts
 from backend.app.api.auth import admin_user
 from backend.app.db.database import list_request_logs, prune_request_logs
+from backend.app.services.request_logging import (
+    should_capture_client,
+    should_capture_path,
+)
 
 router = APIRouter(
     prefix="/api/admin/traffic",
@@ -104,6 +108,11 @@ def traffic_logs(
         since_id=since_id,
         limit=limit,
     )
-    logs = [_serialize_log(row) for row in rows]
     latest_id = max((row["id"] for row in rows), default=int(since_id or 0))
+    logs = [
+        _serialize_log(row)
+        for row in rows
+        if should_capture_path(row.get("path", ""))
+        and should_capture_client(row.get("client_ip", ""))
+    ]
     return {"logs": logs, "latest_id": latest_id}

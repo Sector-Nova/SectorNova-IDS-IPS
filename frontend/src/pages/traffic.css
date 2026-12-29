@@ -49,15 +49,17 @@
 }
 
 .traffic-filters {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(150px, 1fr));
+  display: flex;
+  align-items: flex-end;
   gap: 10px;
+  flex-wrap: wrap;
   margin: 0 0 14px;
 }
 
 .traffic-filters label {
   display: grid;
   gap: 5px;
+  width: min(320px, 100%);
   min-width: 0;
 }
 
@@ -101,7 +103,7 @@
 
 .traffic-table {
   width: 100%;
-  min-width: 1180px;
+  min-width: 960px;
   border-collapse: collapse;
   text-align: left;
 }
@@ -506,15 +508,9 @@ html[data-theme="light"] .traffic-drawer {
   border-left-color: #d7dfea;
 }
 
-@media (max-width: 1024px) {
-  .traffic-filters {
-    grid-template-columns: repeat(2, minmax(150px, 1fr));
-  }
-}
-
 @media (max-width: 640px) {
-  .traffic-filters {
-    grid-template-columns: 1fr;
+  .traffic-filters label {
+    width: 100%;
   }
 
   .traffic-table-wrap {

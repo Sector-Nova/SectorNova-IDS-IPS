@@ -1394,15 +1394,23 @@ class StarterTests(unittest.TestCase):
                 self.assertTrue(lan_row["response_body"].startswith("["))
 
     def test_traffic_capture_only_academy_excludes_admin_health_and_status(self):
-        from backend.app.services.request_logging import should_capture_path
+        from backend.app.services.request_logging import (
+            should_capture_client,
+            should_capture_path,
+        )
 
         self.assertFalse(should_capture_path("/api/health"))
         self.assertFalse(should_capture_path("/api/public-access/status"))
+        self.assertFalse(should_capture_path("/api/whoami-debug"))
+        self.assertFalse(should_capture_path("/api/other-system-endpoint"))
+        self.assertFalse(should_capture_path("/openapi.json"))
+        self.assertFalse(should_capture_path("/docs"))
         self.assertFalse(should_capture_path("/admin"))
         self.assertFalse(should_capture_path("/admin/traffic"))
         self.assertFalse(should_capture_path("/api/admin"))
         self.assertFalse(should_capture_path("/api/admin/traffic/logs"))
         self.assertTrue(should_capture_path("/"))
+        self.assertTrue(should_capture_path("/courses/secure-foundations"))
         self.assertTrue(should_capture_path("/api/site/courses"))
         self.assertTrue(should_capture_path("/api/site/auth/login"))
 
@@ -1428,29 +1436,63 @@ class StarterTests(unittest.TestCase):
                     patch("backend.app.main.start_packet_monitor"), \
                     patch("backend.app.main.start_firewall_drop_monitor"):
                 initialize_database()
+                self.assertFalse(should_capture_client("127.0.0.1"))
+                self.assertFalse(should_capture_client("::1"))
+                self.assertFalse(should_capture_client("192.168.1.1"))
+                self.assertFalse(should_capture_client("unknown"))
+                self.assertTrue(should_capture_client("192.168.1.50"))
+                self.assertTrue(should_capture_client("203.0.113.50"))
                 with TestClient(
                     ClientAddressOverride(app, "127.0.0.1"),
                     raise_server_exceptions=False,
-                ) as client:
-                    self.assertEqual(client.get("/api/health").status_code, 200)
+                ) as local_client:
+                    self.assertEqual(local_client.get("/api/health").status_code, 200)
                     self.assertEqual(
-                        client.get("/api/admin/auth/config").status_code, 200
+                        local_client.get("/api/admin/auth/config").status_code, 200
                     )
                     self.assertEqual(
-                        client.get("/admin/login", follow_redirects=False).status_code,
+                        local_client.get(
+                            "/admin/login", follow_redirects=False
+                        ).status_code,
                         200,
                     )
                     self.assertEqual(
-                        client.get("/api/public-access/status").status_code, 200
+                        local_client.get("/api/public-access/status").status_code, 200
                     )
-                    self.assertEqual(client.get("/api/site/courses").status_code, 200)
+                    self.assertEqual(
+                        local_client.get("/api/site/courses").status_code, 200
+                    )
                 with connection() as conn:
-                    paths = [
+                    local_paths = [
                         row["path"] for row in conn.execute(
                             "SELECT path FROM request_logs ORDER BY id"
                         ).fetchall()
                     ]
-                self.assertEqual(paths, ["/api/site/courses"])
+                self.assertEqual(local_paths, [])
+                with TestClient(
+                    ClientAddressOverride(app, "192.168.1.50"),
+                    raise_server_exceptions=False,
+                ) as visitor_client:
+                    self.assertEqual(
+                        visitor_client.get("/api/health").status_code, 200
+                    )
+                    self.assertIn(
+                        visitor_client.get("/api/whoami-debug").status_code,
+                        (200, 404),
+                    )
+                    self.assertEqual(
+                        visitor_client.get("/api/site/courses").status_code, 200
+                    )
+                with connection() as conn:
+                    rows = [
+                        dict(row) for row in conn.execute(
+                            "SELECT path, client_ip FROM request_logs ORDER BY id"
+                        ).fetchall()
+                    ]
+                self.assertEqual(
+                    rows,
+                    [{"path": "/api/site/courses", "client_ip": "192.168.1.50"}],
+                )
 
     def test_request_logging_skips_binary_and_preserves_streaming_and_downloads(self):
         from fastapi import FastAPI, Request as FastAPIRequest
@@ -1494,7 +1536,10 @@ class StarterTests(unittest.TestCase):
                     patch.object(settings, "tunnel_mode", "direct"), \
                     patch.object(settings, "trusted_proxies", set()):
                 initialize_database()
-                with TestClient(mini, raise_server_exceptions=False) as client:
+                with TestClient(
+                    ClientAddressOverride(mini, "203.0.113.5"),
+                    raise_server_exceptions=False,
+                ) as client:
                     download_response = client.get("/download")
                     self.assertEqual(
                         download_response.content,
@@ -1655,6 +1700,17 @@ class StarterTests(unittest.TestCase):
                     new_ts,
                     path="/api/admin/alerts",
                 )
+                insert(
+                    "local-interface",
+                    new_ts,
+                    client_ip="192.168.1.1",
+                    path="/api/site/courses",
+                )
+                insert(
+                    "system-api",
+                    new_ts,
+                    path="/api/other-system-endpoint",
+                )
                 with TestClient(
                     ClientAddressOverride(app, "127.0.0.1"),
                     raise_server_exceptions=False,
@@ -1680,7 +1736,9 @@ class StarterTests(unittest.TestCase):
                         [log["request_id"] for log in payload["logs"]],
                         ["a", "b"],
                     )
-                    self.assertEqual(payload["latest_id"], payload["logs"][-1]["id"])
+                    self.assertGreaterEqual(
+                        payload["latest_id"], payload["logs"][-1]["id"]
+                    )
                     self.assertIsInstance(payload["logs"][0]["request_headers"], list)
                     self.assertIsInstance(payload["logs"][0]["response_headers"], list)
                     with connection() as conn:
@@ -1769,6 +1827,16 @@ class StarterTests(unittest.TestCase):
         self.assertNotIn("leak-me", truncated)
         self.assertNotIn("also-leak", truncated)
         self.assertIn("visible", truncated)
+
+        otp_body = sanitize_response_body(
+            b'{"otp":"123456","one_time_code":"654321",'
+            b'"verification_code":"998877","note":"safe"}',
+            "application/json",
+        )
+        self.assertNotIn("123456", otp_body)
+        self.assertNotIn("654321", otp_body)
+        self.assertNotIn("998877", otp_body)
+        self.assertIn("safe", otp_body)
 
         headers = json.loads(sanitize_headers([
             ("Authorization", "Bearer secret-token"),

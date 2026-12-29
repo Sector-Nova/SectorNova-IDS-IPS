@@ -683,8 +683,16 @@ def list_request_logs(
     """Return academy traffic records ordered oldest-to-newest."""
     clauses = [
         "NOT (path = '/admin' OR path LIKE '/admin/%' "
-        "OR path = '/api/admin' OR path LIKE '/api/admin/%' "
-        "OR path IN ('/api/health', '/api/public-access/status'))"
+        "OR path = '/api' OR (path LIKE '/api/%' AND path <> '/api/site' "
+        "AND path NOT LIKE '/api/site/%') "
+        "OR path = '/docs' OR path LIKE '/docs/%' "
+        "OR path = '/redoc' OR path LIKE '/redoc/%' "
+        "OR path IN ('/openapi.json', '/favicon.ico', '/favicon.svg'))",
+        "client_ip NOT IN ('', 'unknown', 'localhost', '127.0.0.1', '::1', "
+        "'0.0.0.0', '::')",
+        "client_ip NOT LIKE '127.%'",
+        "client_ip NOT LIKE '169.254.%'",
+        "client_ip NOT LIKE 'fe80:%'",
     ]
     params: list = []
     if ip:

@@ -3,30 +3,8 @@ import { createPortal } from "react-dom";
 import client from "../api/client";
 import "./traffic.css";
 
-const METHODS = ["", "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
-const RANGE_OPTIONS = [
-  { value: "all", label: "All time" },
-  { value: "15m", label: "Last 15 minutes" },
-  { value: "1h", label: "Last hour" },
-  { value: "24h", label: "Last 24 hours" },
-  { value: "7d", label: "Last 7 days" },
-  { value: "custom", label: "Custom range" },
-];
-const RANGE_MINUTES = { "15m": 15, "1h": 60, "24h": 1440, "7d": 10080 };
-const EMPTY_FILTERS = { ip: "", method: "", status: "", path: "", from: "", to: "" };
-
 function pad(value) {
   return String(value).padStart(2, "0");
-}
-
-function toLocalInput(date) {
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
-}
-
-function toIso(value) {
-  if (!value) return "";
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? "" : date.toISOString();
 }
 
 function formatTime(value) {
@@ -104,57 +82,31 @@ function isTextualContentType(value) {
   ].includes(mediaType);
 }
 
-function buildParams(filters, sinceId) {
-  const params = {};
-  if (filters.ip.trim()) params.ip = filters.ip.trim();
-  if (filters.method) params.method = filters.method;
-  if (filters.status.trim()) params.status = filters.status.trim();
-  if (filters.path.trim()) params.path = filters.path.trim();
-  const from = toIso(filters.from);
-  const to = toIso(filters.to);
-  if (from) params.from = from;
-  if (to) params.to = to;
-  if (sinceId > 0) params.since_id = sinceId;
-  return params;
-}
-
-function HeaderList({ headers, emptyLabel }) {
-  if (!headers || !headers.length) {
-    return <p className="traffic-muted">{emptyLabel}</p>;
-  }
-  return <div className="traffic-headers-table" role="table" aria-label="Captured headers">
-    <div className="traffic-header-row traffic-header-head" role="row">
-      <span role="columnheader">Name</span>
-      <span role="columnheader">Value</span>
-    </div>
-    {headers.map((header, index) => <div className="traffic-header-row" role="row" key={`${header.name}-${index}`}>
-      <span className="mono" role="cell">{header.name}</span>
-      <span className="mono traffic-header-value" role="cell">{header.value}</span>
-    </div>)}
-  </div>;
+function formatHeaders(headers) {
+  return (headers || [])
+    .map((header) => `${header.name}: ${header.value}`)
+    .join("\n");
 }
 
 function RequestDetails({ log }) {
   const parameters = parseQuery(log.query_string);
+  const parameterText = parameters
+    .map((parameter) => `${parameter.key}: ${parameter.value || "—"}`)
+    .join("\n");
   return <div className="traffic-detail-body">
     <dl className="traffic-detail-grid">
-      <div><dt>Source</dt><dd className="mono">{log.client_ip || "—"}</dd></div>
-      <div><dt>Destination</dt><dd className="mono">{log.host || "—"}</dd></div>
+      <div><dt>Device IP</dt><dd className="mono">{log.client_ip || "—"}</dd></div>
+      <div><dt>Destination</dt><dd className="mono">{log.host || "SectorNova Learning Academy"}</dd></div>
       <div><dt>Method</dt><dd className="mono">{log.method || "—"}</dd></div>
-      <div><dt>Request ID</dt><dd className="mono">{log.request_id}</dd></div>
       <div><dt>Timestamp</dt><dd className="mono">{log.timestamp_utc}</dd></div>
       <div><dt>Size</dt><dd>{formatBytes(log.request_size)}</dd></div>
+      <div><dt>Request ID</dt><dd className="mono">{log.request_id}</dd></div>
     </dl>
-    <h3>Request headers</h3>
-    <HeaderList headers={log.request_headers} emptyLabel="No request headers captured." />
+    <h3>Headers</h3>
+    <pre className="traffic-code">{formatHeaders(log.request_headers) || "No request headers captured."}</pre>
     <h3>Parameters</h3>
-    {parameters.length ? <div className="traffic-params">
-      {parameters.map((parameter, index) => <div key={`${parameter.key}-${index}`}>
-        <span className="mono">{parameter.key}</span>
-        <span className="mono traffic-param-value">{parameter.value || "—"}</span>
-      </div>)}
-    </div> : <p className="traffic-muted">No query parameters.</p>}
-    <h3>Request body</h3>
+    <pre className="traffic-code">{parameterText || "No query parameters."}</pre>
+    <h3>Body</h3>
     <pre className="traffic-code">{log.request_body || "No request body captured."}</pre>
     {Boolean(log.body_truncated) && <p className="traffic-note">Request body saved up to the 4096 byte limit.</p>}
   </div>;
@@ -170,14 +122,14 @@ function ResponseDetails({ log }) {
     <dl className="traffic-detail-grid">
       <div><dt>Status</dt><dd><span className={`traffic-status traffic-status-${statusClass(log.status_code)}`}>{log.status_code}</span></dd></div>
       <div><dt>Duration</dt><dd>{formatDuration(log.response_time_ms)}</dd></div>
-      <div><dt>Response size</dt><dd>{formatBytes(log.response_size)}</dd></div>
+      <div><dt>Size</dt><dd>{formatBytes(log.response_size)}</dd></div>
       <div><dt>Content type</dt><dd className="mono">{contentType || "—"}</dd></div>
-      <div><dt>Source</dt><dd className="mono">{log.host || "SectorNova Learning Academy"}</dd></div>
-      <div><dt>Destination</dt><dd className="mono">{log.client_ip || "—"}</dd></div>
+      <div><dt>From</dt><dd className="mono">{log.host || "SectorNova Learning Academy"}</dd></div>
+      <div><dt>Device IP</dt><dd className="mono">{log.client_ip || "—"}</dd></div>
     </dl>
-    <h3>Response headers</h3>
-    <HeaderList headers={log.response_headers} emptyLabel="No response headers captured." />
-    <h3>Response body</h3>
+    <h3>Headers</h3>
+    <pre className="traffic-code">{formatHeaders(log.response_headers) || "No response headers captured."}</pre>
+    <h3>Body</h3>
     <pre className="traffic-code">{log.response_body || placeholder}</pre>
     {Boolean(log.response_body_truncated) && <p className="traffic-note">Response body saved up to the 4096 byte limit.</p>}
   </div>;
@@ -185,8 +137,7 @@ function ResponseDetails({ log }) {
 
 export default function Traffic() {
   const [logs, setLogs] = useState([]);
-  const [filters, setFilters] = useState(EMPTY_FILTERS);
-  const [timeRange, setTimeRange] = useState("all");
+  const [ipFilter, setIpFilter] = useState("");
   const [paused, setPaused] = useState(false);
   const [notice, setNotice] = useState("");
   const [loading, setLoading] = useState(false);
@@ -200,7 +151,7 @@ export default function Traffic() {
   const pendingScrollRef = useRef(null);
   const scrollToBottomRef = useRef(false);
   const hasLoadedRef = useRef(false);
-  const filterKey = useMemo(() => JSON.stringify(filters), [filters]);
+  const filterKey = useMemo(() => ipFilter.trim(), [ipFilter]);
 
   useEffect(() => {
     const filtersChanged = filterKeyRef.current !== filterKey;
@@ -225,17 +176,27 @@ export default function Traffic() {
       const isInitial = sinceId === 0;
       if (isInitial) setLoading(true);
       try {
-        const { data } = await client.get("/api/admin/traffic/logs", {
-          params: buildParams(filters, sinceId),
-        });
+        const params = {};
+        if (filterKey) params.ip = filterKey;
+        if (sinceId > 0) params.since_id = sinceId;
+        const { data } = await client.get("/api/admin/traffic/logs", { params });
         if (cancelled) return;
         const incoming = Array.isArray(data.logs) ? data.logs : [];
         if (incoming.length) {
           const table = scrollRef.current;
+          let trimAllowed = isInitial;
           if (!isInitial && table) {
+            const tableRect = table.getBoundingClientRect();
+            const anchor = Array.from(
+              table.querySelectorAll("tbody tr[data-row-key]"),
+            ).find((row) => row.getBoundingClientRect().bottom > tableRect.top);
+            const atBottom = table.scrollHeight - table.scrollTop - table.clientHeight < 80;
+            trimAllowed = atBottom;
             pendingScrollRef.current = {
               top: table.scrollTop,
               left: table.scrollLeft,
+              anchorKey: anchor?.dataset.rowKey || null,
+              anchorTop: anchor ? anchor.getBoundingClientRect().top : null,
             };
           }
           if (isInitial && !hasLoadedRef.current) {
@@ -248,7 +209,7 @@ export default function Traffic() {
             const merged = new Map(current.map((item) => [item.id, item]));
             incoming.forEach((item) => merged.set(item.id, item));
             const ordered = Array.from(merged.values()).sort((a, b) => a.id - b.id);
-            return ordered.length > 800 ? ordered.slice(-800) : ordered;
+            return ordered.length > 800 && trimAllowed ? ordered.slice(-800) : ordered;
           });
         } else if (isInitial) {
           hasLoadedRef.current = true;
@@ -268,7 +229,7 @@ export default function Traffic() {
       }
     }
 
-    const delay = filtersChanged ? 250 : 0;
+    const delay = filtersChanged ? 300 : 0;
     startTimer = window.setTimeout(() => {
       refresh();
       intervalId = window.setInterval(refresh, 1500);
@@ -279,7 +240,7 @@ export default function Traffic() {
       window.clearTimeout(startTimer);
       if (intervalId) window.clearInterval(intervalId);
     };
-  }, [filterKey, filters, paused]);
+  }, [filterKey, paused]);
 
   useLayoutEffect(() => {
     const table = scrollRef.current;
@@ -291,8 +252,20 @@ export default function Traffic() {
       return;
     }
     if (pendingScrollRef.current) {
-      table.scrollLeft = pendingScrollRef.current.left;
-      table.scrollTop = pendingScrollRef.current.top;
+      const pending = pendingScrollRef.current;
+      table.scrollLeft = pending.left;
+      let restored = false;
+      if (pending.anchorKey && pending.anchorTop != null) {
+        const anchor = Array.from(
+          table.querySelectorAll("tbody tr[data-row-key]"),
+        ).find((row) => row.dataset.rowKey === pending.anchorKey);
+        if (anchor) {
+          const delta = anchor.getBoundingClientRect().top - pending.anchorTop;
+          table.scrollTop = pending.top + delta;
+          restored = true;
+        }
+      }
+      if (!restored) table.scrollTop = pending.top;
       pendingScrollRef.current = null;
     }
   }, [logs]);
@@ -309,7 +282,6 @@ export default function Traffic() {
   const rows = useMemo(() => {
     const list = [];
     logs.forEach((log) => {
-      const destination = log.host || "SectorNova Learning Academy";
       const displayPath = `${log.path}${log.query_string ? `?${log.query_string}` : ""}`;
       const requestMillis = Date.parse(log.timestamp_utc);
       const responseTime = Number.isFinite(requestMillis)
@@ -319,59 +291,27 @@ export default function Traffic() {
         key: `${log.request_id}-request`,
         kind: "request",
         log,
-        number: log.id * 2 - 1,
         time: log.timestamp_utc,
-        source: log.client_ip,
-        destination,
+        deviceIp: log.client_ip,
         method: log.method,
         path: displayPath,
         status: null,
         size: log.request_size,
-        duration: null,
       });
       list.push({
         key: `${log.request_id}-response`,
         kind: "response",
         log,
-        number: log.id * 2,
         time: responseTime,
-        source: destination,
-        destination: log.client_ip,
+        deviceIp: log.client_ip,
         method: log.method,
         path: displayPath,
         status: log.status_code,
         size: log.response_size,
-        duration: log.response_time_ms,
       });
     });
     return list;
   }, [logs]);
-
-  function updateFilter(key, value) {
-    setFilters((current) => ({ ...current, [key]: value }));
-  }
-
-  function updateTimeFilter(key, value) {
-    setTimeRange("custom");
-    updateFilter(key, value);
-  }
-
-  function changeRange(value) {
-    setTimeRange(value);
-    const minutes = RANGE_MINUTES[value];
-    if (minutes) {
-      const now = new Date();
-      const from = new Date(now.getTime() - minutes * 60_000);
-      setFilters((current) => ({ ...current, from: toLocalInput(from), to: "" }));
-    } else if (value === "all") {
-      setFilters((current) => ({ ...current, from: "", to: "" }));
-    }
-  }
-
-  function clearFilters() {
-    setFilters({ ...EMPTY_FILTERS });
-    setTimeRange("all");
-  }
 
   function openRow(row, kind) {
     setSelected({ requestId: row.log.request_id, log: row.log, rowType: kind });
@@ -388,8 +328,8 @@ export default function Traffic() {
     <div className="page-intro traffic-intro">
       <div>
         <div className="eyebrow">LIVE HTTP TRAFFIC</div>
-        <h1>Traffic viewer</h1>
-        <p>Live HTTP exchanges between academy visitors and SectorNova Learning Academy. Secrets are masked and bodies are limited to 4096 bytes.</p>
+        <h1>Academy traffic</h1>
+        <p>Incoming requests from devices to SectorNova Learning Academy and the academy&apos;s outgoing responses. Secrets are masked and bodies are limited to 4096 bytes.</p>
       </div>
       <div className="traffic-live-controls">
         <span className={`traffic-live-state ${paused ? "paused" : "live"}`}><i />{paused ? "PAUSED" : "LIVE"}</span>
@@ -400,101 +340,43 @@ export default function Traffic() {
     <section className="panel traffic-panel">
       <div className="section-heading traffic-heading">
         <div>
-          <div className="eyebrow">HTTP EXCHANGES</div>
-          <h2>Academy traffic</h2>
+          <div className="eyebrow">DEVICE TRAFFIC</div>
+          <h2>Incoming requests and outgoing responses</h2>
         </div>
         <div className="traffic-summary">
           <span>{logs.length} {logs.length === 1 ? "exchange" : "exchanges"}</span>
           {newCount > 0 && <button className="secondary-button" onClick={jumpToLatest}>{newCount} new · Jump to latest</button>}
-          <button className="secondary-button" onClick={clearFilters}>Clear filters</button>
         </div>
       </div>
       <div className="traffic-filters">
         <label>
-          <span>IP address</span>
+          <span>Device IP</span>
           <input
-            aria-label="Filter by IP address"
+            aria-label="Filter by device IP"
             placeholder="e.g. 192.168.1.50"
-            value={filters.ip}
-            onChange={(event) => updateFilter("ip", event.target.value)}
+            value={ipFilter}
+            onChange={(event) => setIpFilter(event.target.value)}
           />
         </label>
-        <label>
-          <span>Method</span>
-          <select
-            aria-label="Filter by method"
-            value={filters.method}
-            onChange={(event) => updateFilter("method", event.target.value)}
-          >
-            {METHODS.map((method) => <option key={method || "all"} value={method}>{method || "All methods"}</option>)}
-          </select>
-        </label>
-        <label>
-          <span>Status</span>
-          <input
-            aria-label="Filter by status"
-            placeholder="e.g. 404 or 4xx"
-            value={filters.status}
-            onChange={(event) => updateFilter("status", event.target.value)}
-          />
-        </label>
-        <label>
-          <span>Path</span>
-          <input
-            aria-label="Filter by path"
-            placeholder="/api/site/courses"
-            value={filters.path}
-            onChange={(event) => updateFilter("path", event.target.value)}
-          />
-        </label>
-        <label>
-          <span>Time range</span>
-          <select
-            aria-label="Time range preset"
-            value={timeRange}
-            onChange={(event) => changeRange(event.target.value)}
-          >
-            {RANGE_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-          </select>
-        </label>
-        <label>
-          <span>From</span>
-          <input
-            aria-label="Filter from time"
-            type="datetime-local"
-            value={filters.from}
-            onChange={(event) => updateTimeFilter("from", event.target.value)}
-          />
-        </label>
-        <label>
-          <span>To</span>
-          <input
-            aria-label="Filter to time"
-            type="datetime-local"
-            value={filters.to}
-            onChange={(event) => updateTimeFilter("to", event.target.value)}
-          />
-        </label>
+        {ipFilter && <button className="secondary-button" onClick={() => setIpFilter("")}>Clear IP filter</button>}
       </div>
       <div className="traffic-table-wrap" ref={scrollRef}>
         <table className="traffic-table">
           <thead>
             <tr>
-              <th>NO</th>
-              <th>TIME</th>
-              <th>SOURCE</th>
-              <th>DESTINATION</th>
-              <th>DIRECTION</th>
-              <th>METHOD</th>
-              <th>PATH</th>
-              <th>STATUS</th>
-              <th>SIZE</th>
-              <th>DURATION</th>
+              <th>Time</th>
+              <th>Device IP</th>
+              <th>Direction</th>
+              <th>Method</th>
+              <th>Path</th>
+              <th>Status</th>
+              <th>Size</th>
             </tr>
           </thead>
           <tbody>
             {rows.map((row) => <tr
               key={row.key}
+              data-row-key={row.key}
               className={`traffic-row traffic-row-${row.kind}${selected?.requestId === row.log.request_id ? " traffic-row-selected" : ""}`}
               tabIndex={0}
               onClick={() => openRow(row, row.kind)}
@@ -505,10 +387,8 @@ export default function Traffic() {
                 }
               }}
             >
-              <td className="traffic-no">{row.number}</td>
               <td className="traffic-time" title={formatFullTime(row.time)}>{formatTime(row.time)}</td>
-              <td className="mono traffic-ip" title={row.source}>{row.source}</td>
-              <td className="mono traffic-ip" title={row.destination}>{row.destination}</td>
+              <td className="mono traffic-ip" title={row.deviceIp}>{row.deviceIp}</td>
               <td><span className={`traffic-direction traffic-direction-${row.kind}`}>{row.kind === "request" ? "Incoming" : "Outgoing"}</span></td>
               <td><span className="traffic-method">{row.method}</span></td>
               <td className="mono traffic-path" title={row.path}>{row.path}</td>
@@ -516,13 +396,12 @@ export default function Traffic() {
                 ? <span className={`traffic-status traffic-status-${statusClass(row.status)}`}>{row.status}</span>
                 : <span className="traffic-muted">—</span>}</td>
               <td className="traffic-size" title={`${row.size} bytes`}>{formatBytes(row.size)}</td>
-              <td className="traffic-duration">{row.kind === "response" ? formatDuration(row.duration) : <span className="traffic-muted">—</span>}</td>
             </tr>)}
           </tbody>
         </table>
         {!rows.length && <div className="traffic-empty">{loading ? "Loading captured traffic…" : "No academy HTTP traffic matches these filters."}</div>}
       </div>
-      <p className="traffic-footnote">Rows update every 1.5 seconds while live. Click a request or response row to inspect headers, parameters, and saved bodies.</p>
+      <p className="traffic-footnote">Rows update every 1.5 seconds while live. Click an incoming or outgoing row to inspect that exchange&apos;s Request and Response as plain text.</p>
     </section>
     {selected && createPortal(
       <div className="traffic-drawer-backdrop" onClick={() => setSelected(null)}>
@@ -542,7 +421,7 @@ export default function Traffic() {
           </div>
           <div className="traffic-exchange-meta">
             <span className="mono">{selected.log.client_ip}</span>
-            <span>→</span>
+            <span>↔</span>
             <span className="mono">{selected.log.host || "SectorNova Learning Academy"}</span>
             <span className={`traffic-status traffic-status-${statusClass(selected.log.status_code)}`}>{selected.log.status_code}</span>
           </div>
