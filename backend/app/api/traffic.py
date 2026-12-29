@@ -10,6 +10,7 @@ from backend.app.api.alerts import load_alerts
 from backend.app.api.auth import admin_user
 from backend.app.db.database import list_request_logs, prune_request_logs
 from backend.app.services.request_logging import (
+    is_loopback_hostname,
     should_capture_client,
     should_capture_path,
 )
@@ -77,6 +78,15 @@ def _serialize_log(row: dict) -> dict:
     data["response_headers"] = _parse_headers(data.get("response_headers"))
     data["body_truncated"] = bool(data.get("body_truncated"))
     data["response_body_truncated"] = bool(data.get("response_body_truncated"))
+    host = str(data.get("host") or "").strip()
+    via = str(data.get("via_tunnel") or "").strip().lower()
+    request_size = int(data.get("request_size") or 0)
+    response_size = int(data.get("response_size") or 0)
+    data["size_captured"] = bool(
+        host or via in {"cloudflare", "direct"} or request_size or response_size
+    )
+    data["host"] = "" if is_loopback_hostname(host) else host
+    data["via_tunnel"] = via if via in {"cloudflare", "direct"} else ""
     return data
 
 

@@ -116,6 +116,7 @@ def initialize_database() -> None:
                 timestamp_utc TEXT NOT NULL,
                 client_ip TEXT NOT NULL,
                 host TEXT NOT NULL DEFAULT '',
+                via_tunnel TEXT NOT NULL DEFAULT '',
                 method TEXT NOT NULL,
                 path TEXT NOT NULL,
                 query_string TEXT NOT NULL DEFAULT '',
@@ -266,6 +267,7 @@ def _migrate_request_logs(conn: sqlite3.Connection) -> None:
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(request_logs)")}
     additions = {
         "host": "TEXT NOT NULL DEFAULT ''",
+        "via_tunnel": "TEXT NOT NULL DEFAULT ''",
         "request_headers": "TEXT NOT NULL DEFAULT '[]'",
         "request_size": "INTEGER NOT NULL DEFAULT 0",
         "response_headers": "TEXT NOT NULL DEFAULT '[]'",
@@ -617,16 +619,17 @@ def record_request_log(record: dict) -> int:
     with connection() as conn:
         cursor = conn.execute(
             "INSERT INTO request_logs (request_id, timestamp_utc, client_ip, host, "
-            "method, path, query_string, request_headers, request_body, "
+            "via_tunnel, method, path, query_string, request_headers, request_body, "
             "body_truncated, request_size, status_code, response_time_ms, "
             "response_headers, response_body, response_body_truncated, "
             "response_size, user_agent, cf_ray, login_result, attempted_username) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 record["request_id"],
                 record["timestamp_utc"],
                 record["client_ip"],
                 record.get("host", ""),
+                record.get("via_tunnel", ""),
                 record["method"],
                 record["path"],
                 record.get("query_string", ""),
@@ -696,8 +699,8 @@ def list_request_logs(
     ]
     params: list = []
     if ip:
-        clauses.append("client_ip LIKE ?")
-        params.append(f"%{ip}%")
+        clauses.append("(client_ip LIKE ? OR host LIKE ?)")
+        params.extend([f"%{ip}%", f"%{ip}%"])
     if method:
         clauses.append("UPPER(method) = ?")
         params.append(method.upper())

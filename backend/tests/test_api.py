@@ -1496,7 +1496,7 @@ class StarterTests(unittest.TestCase):
 
     def test_request_logging_skips_binary_and_preserves_streaming_and_downloads(self):
         from fastapi import FastAPI, Request as FastAPIRequest
-        from fastapi.responses import Response, StreamingResponse
+        from fastapi.responses import FileResponse, Response, StreamingResponse
         from backend.app.services.request_logging import RequestLoggingMiddleware
 
         mini = FastAPI()
@@ -1523,6 +1523,10 @@ class StarterTests(unittest.TestCase):
             body = await request.body()
             return {"received": len(body)}
 
+        @mini.post("/ignore-body")
+        def ignore_body():
+            return {"ok": True}
+
         @mini.get("/secret")
         def secret():
             return Response(
@@ -1532,6 +1536,14 @@ class StarterTests(unittest.TestCase):
 
         mini.add_middleware(RequestLoggingMiddleware)
         with tempfile.TemporaryDirectory() as directory:
+            file_payload = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 32
+            file_path = Path(directory) / "artifact.bin"
+            file_path.write_bytes(file_payload)
+
+            @mini.get("/file")
+            def file_download():
+                return FileResponse(file_path, media_type="image/png")
+
             with patch.object(settings, "database_path", Path(directory) / "test.db"), \
                     patch.object(settings, "tunnel_mode", "direct"), \
                     patch.object(settings, "trusted_proxies", set()):
@@ -1558,6 +1570,15 @@ class StarterTests(unittest.TestCase):
                     self.assertEqual(
                         upload_response.json(), {"received": len(upload_body)}
                     )
+                    ignored_body = b"I" * 123
+                    ignored_response = client.post(
+                        "/ignore-body",
+                        content=ignored_body,
+                        headers={"Content-Type": "application/octet-stream"},
+                    )
+                    self.assertEqual(ignored_response.json(), {"ok": True})
+                    file_response = client.get("/file")
+                    self.assertEqual(file_response.content, file_payload)
                     secret_response = client.get("/secret")
                     self.assertEqual(
                         secret_response.json()["access_token"], "should-hide"
@@ -1569,7 +1590,7 @@ class StarterTests(unittest.TestCase):
                         ).fetchall()
                     ]
                 by_path = {row["path"]: row for row in rows}
-                self.assertEqual(len(rows), 5)
+                self.assertEqual(len(rows), 7)
                 self.assertEqual(by_path["/download"]["response_body"], "")
                 self.assertEqual(
                     by_path["/download"]["response_size"],
@@ -1591,11 +1612,87 @@ class StarterTests(unittest.TestCase):
                 self.assertEqual(
                     by_path["/upload"]["request_size"], len(upload_body)
                 )
+                self.assertEqual(
+                    by_path["/ignore-body"]["request_size"], len(ignored_body)
+                )
+                self.assertEqual(
+                    by_path["/file"]["response_size"], len(file_payload)
+                )
+                self.assertEqual(by_path["/file"]["response_body"], "")
+                self.assertEqual(by_path["/file"]["via_tunnel"], "direct")
+                self.assertEqual(by_path["/file"]["host"], "testserver")
                 secret_body = by_path["/secret"]["response_body"]
                 self.assertEqual(secret_body.count("***"), 2)
                 self.assertNotIn("should-hide", secret_body)
                 self.assertNotIn("also-hide", secret_body)
                 self.assertIn("visible", secret_body)
+
+    def test_request_logging_saves_academy_host_and_via_with_each_request(self):
+        from fastapi import FastAPI
+        from backend.app.services.request_logging import RequestLoggingMiddleware
+
+        mini = FastAPI()
+
+        @mini.get("/api/site/courses")
+        def courses():
+            return {"courses": []}
+
+        mini.add_middleware(RequestLoggingMiddleware)
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(settings, "database_path", Path(directory) / "test.db"):
+                initialize_database()
+                with patch.object(settings, "tunnel_mode", "cloudflare"), \
+                        patch.object(
+                            settings, "trusted_proxies", {"127.0.0.1/32"}
+                        ):
+                    with TestClient(
+                        ClientAddressOverride(mini, "127.0.0.1"),
+                        raise_server_exceptions=False,
+                    ) as tunnel_client:
+                        response = tunnel_client.get(
+                            "/api/site/courses",
+                            headers={
+                                "Host": "academy-tunnel.trycloudflare.com",
+                                "CF-Connecting-IP": "203.0.113.40",
+                            },
+                        )
+                        self.assertEqual(response.status_code, 200)
+                with patch.object(settings, "tunnel_mode", "direct"), \
+                        patch.object(settings, "trusted_proxies", set()):
+                    with TestClient(
+                        ClientAddressOverride(mini, "192.168.1.50"),
+                        raise_server_exceptions=False,
+                    ) as lan_client:
+                        response = lan_client.get(
+                            "/api/site/courses",
+                            headers={
+                                "Host": "academy.local:8000",
+                                "X-Forwarded-Host": "wrong.example",
+                            },
+                        )
+                        self.assertEqual(response.status_code, 200)
+                with connection() as conn:
+                    rows = [
+                        dict(row) for row in conn.execute(
+                            "SELECT host, client_ip, via_tunnel "
+                            "FROM request_logs ORDER BY id"
+                        ).fetchall()
+                    ]
+                self.assertEqual(
+                    rows,
+                    [
+                        {
+                            "host": "academy-tunnel.trycloudflare.com",
+                            "client_ip": "203.0.113.40",
+                            "via_tunnel": "cloudflare",
+                        },
+                        {
+                            "host": "academy.local:8000",
+                            "client_ip": "192.168.1.50",
+                            "via_tunnel": "direct",
+                        },
+                    ],
+                )
 
     def test_traffic_logs_api_is_admin_only_and_supports_filters_and_retention(self):
         interfaces = [{
@@ -1649,30 +1746,40 @@ class StarterTests(unittest.TestCase):
                     timestamp,
                     *,
                     client_ip="203.0.113.10",
+                    host="academy.example",
+                    via_tunnel="cloudflare",
                     method="GET",
                     path="/api/site/courses",
                     query="",
                     status=200,
+                    request_body="",
+                    request_size=0,
                     response_body='{"ok":true}',
+                    response_size=None,
                 ):
                     record_request_log({
                         "request_id": request_id,
                         "timestamp_utc": timestamp,
                         "client_ip": client_ip,
-                        "host": "academy.example",
+                        "host": host,
+                        "via_tunnel": via_tunnel,
                         "method": method,
                         "path": path,
                         "query_string": query,
                         "request_headers": "[]",
-                        "request_body": "",
+                        "request_body": request_body,
                         "body_truncated": 0,
-                        "request_size": 0,
+                        "request_size": request_size,
                         "status_code": status,
                         "response_time_ms": 12.5,
                         "response_headers": "[]",
                         "response_body": response_body,
                         "response_body_truncated": 0,
-                        "response_size": len(response_body.encode("utf-8")),
+                        "response_size": (
+                            len(response_body.encode("utf-8"))
+                            if response_size is None
+                            else response_size
+                        ),
                         "user_agent": "TestAgent/1.0",
                         "cf_ray": "",
                         "login_result": "",
@@ -1683,17 +1790,40 @@ class StarterTests(unittest.TestCase):
                 insert(
                     "a",
                     new_ts,
+                    request_body='{"query":"courses"}',
+                    request_size=len('{"query":"courses"}'.encode("utf-8")),
                     response_body='{"courses":[]}',
                 )
                 insert(
                     "b",
                     new_ts,
                     client_ip="198.51.100.7",
+                    host="10.226.225.169",
                     method="POST",
                     path="/api/site/auth/login",
                     query="token=***",
                     status=401,
+                    request_body='{"username":"u","password":"***"}',
+                    request_size=len(
+                        '{"username":"u","password":"***"}'.encode("utf-8")
+                    ),
                     response_body='{"detail":"Invalid username or password"}',
+                )
+                insert(
+                    "legacy-missing",
+                    new_ts,
+                    host="",
+                    via_tunnel="",
+                    path="/api/site/legacy",
+                    response_body="",
+                    response_size=0,
+                )
+                insert(
+                    "loopback-host",
+                    new_ts,
+                    client_ip="203.0.113.88",
+                    host="127.0.0.1:8000",
+                    path="/api/site/loopback-host",
                 )
                 insert(
                     "legacy-admin",
@@ -1734,13 +1864,46 @@ class StarterTests(unittest.TestCase):
                     payload = response.json()
                     self.assertEqual(
                         [log["request_id"] for log in payload["logs"]],
-                        ["a", "b"],
+                        ["a", "b", "legacy-missing", "loopback-host"],
                     )
                     self.assertGreaterEqual(
                         payload["latest_id"], payload["logs"][-1]["id"]
                     )
                     self.assertIsInstance(payload["logs"][0]["request_headers"], list)
                     self.assertIsInstance(payload["logs"][0]["response_headers"], list)
+                    by_request_id = {
+                        log["request_id"]: log for log in payload["logs"]
+                    }
+                    self.assertEqual(
+                        by_request_id["a"]["host"], "academy.example"
+                    )
+                    self.assertEqual(
+                        by_request_id["a"]["via_tunnel"], "cloudflare"
+                    )
+                    self.assertTrue(by_request_id["a"]["size_captured"])
+                    self.assertEqual(
+                        by_request_id["a"]["request_size"],
+                        len('{"query":"courses"}'.encode("utf-8")),
+                    )
+                    self.assertEqual(
+                        by_request_id["a"]["response_size"],
+                        len('{"courses":[]}'.encode("utf-8")),
+                    )
+                    self.assertEqual(
+                        by_request_id["b"]["host"], "10.226.225.169"
+                    )
+                    self.assertEqual(
+                        by_request_id["legacy-missing"]["host"], ""
+                    )
+                    self.assertEqual(
+                        by_request_id["legacy-missing"]["via_tunnel"], ""
+                    )
+                    self.assertFalse(
+                        by_request_id["legacy-missing"]["size_captured"]
+                    )
+                    self.assertEqual(
+                        by_request_id["loopback-host"]["host"], ""
+                    )
                     with connection() as conn:
                         remaining_ids = {
                             row["request_id"] for row in conn.execute(
@@ -1762,6 +1925,15 @@ class StarterTests(unittest.TestCase):
                     self.assertEqual(
                         [log["request_id"] for log in filtered["logs"]], ["b"]
                     )
+                    host_filtered = client.get(
+                        "/api/admin/traffic/logs",
+                        headers=admin_headers,
+                        params={"ip": "10.226.225.169"},
+                    ).json()
+                    self.assertEqual(
+                        [log["request_id"] for log in host_filtered["logs"]],
+                        ["b"],
+                    )
                     future = (now + timedelta(hours=1)).isoformat().replace(
                         "+00:00", "Z"
                     )
@@ -1771,7 +1943,8 @@ class StarterTests(unittest.TestCase):
                         params={"from": new_ts, "to": future},
                     ).json()
                     self.assertEqual(
-                        [log["request_id"] for log in ranged["logs"]], ["a", "b"]
+                        [log["request_id"] for log in ranged["logs"]],
+                        ["a", "b", "legacy-missing", "loopback-host"],
                     )
                     first_id = ranged["logs"][0]["id"]
                     incremental = client.get(
@@ -1780,7 +1953,8 @@ class StarterTests(unittest.TestCase):
                         params={"since_id": first_id},
                     ).json()
                     self.assertEqual(
-                        [log["request_id"] for log in incremental["logs"]], ["b"]
+                        [log["request_id"] for log in incremental["logs"]],
+                        ["b", "legacy-missing", "loopback-host"],
                     )
                     not_found = client.get(
                         "/api/admin/traffic/logs",

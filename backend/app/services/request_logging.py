@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 import ipaddress
 import json
 import logging
+import os
 import re
 import time
 import uuid
@@ -104,6 +105,43 @@ def should_capture_path(path: str) -> bool:
     if candidate.startswith("/api"):
         return candidate == "/api/site" or candidate.startswith("/api/site/")
     return True
+
+
+def _hostname_from_header(value: str) -> str:
+    """Extract the hostname from a Host header without any port suffix."""
+    text = str(value or "").split(",", 1)[0].strip()
+    if not text:
+        return ""
+    if text.startswith("["):
+        end = text.find("]")
+        if end > 0:
+            return text[1:end][:MAX_HOST_CHARS]
+    if text.count(":") == 1:
+        name, port = text.rsplit(":", 1)
+        if port.isdigit():
+            return name[:MAX_HOST_CHARS]
+    return text[:MAX_HOST_CHARS]
+
+
+def is_loopback_hostname(value: str) -> bool:
+    """Return true for localhost or loopback host values, with or without port."""
+    hostname = _hostname_from_header(value).strip().strip(".").lower()
+    if not hostname:
+        return False
+    if hostname == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return False
+
+
+def _parse_content_length(value: str) -> int:
+    try:
+        length = int(str(value or "").strip())
+    except (TypeError, ValueError):
+        return 0
+    return max(0, length)
 
 
 def should_capture_client(client_ip: str) -> bool:
@@ -359,16 +397,14 @@ class RequestLoggingMiddleware:
         except Exception:
             headers = {}
 
-        host = (headers.get("host") or headers.get("x-forwarded-host") or "")
-        host = host.split(",", 1)[0].strip()[:MAX_HOST_CHARS]
-        if not host:
-            server = scope.get("server")
-            if server and server[0]:
-                host = str(server[0])[:MAX_HOST_CHARS]
+        host = (
+            headers.get("host", "").split(",", 1)[0].strip()[:MAX_HOST_CHARS]
+        )
 
         peer = scope.get("client")
         peer_ip = peer[0] if peer else "unknown"
         client_ip = peer_ip
+        via_tunnel = "direct"
         try:
             identity = resolve_client_identity(
                 peer_ip,
@@ -377,6 +413,9 @@ class RequestLoggingMiddleware:
                 settings.tunnel_mode,
             )
             client_ip = identity.client_ip
+            via_tunnel = (
+                "cloudflare" if identity.via_tunnel == "cloudflare" else "direct"
+            )
         except Exception:
             logger.exception("Could not resolve visitor IP for request logging.")
 
@@ -388,6 +427,7 @@ class RequestLoggingMiddleware:
         capture_request_body = _is_textual_content_type(
             request_content_type, default=True
         )
+        declared_request_size = _parse_content_length(headers.get("content-length"))
         captured_body = bytearray()
         body_truncated = False
         request_size = 0
@@ -451,6 +491,13 @@ class RequestLoggingMiddleware:
                                     response_body_truncated = True
                             else:
                                 response_body_truncated = True
+                elif message_type == "http.response.pathsend":
+                    try:
+                        file_path = str(message.get("path") or "")
+                        if file_path:
+                            response_size = os.path.getsize(file_path)
+                    except OSError:
+                        pass
             except Exception:
                 pass
             await send(message)
@@ -470,8 +517,9 @@ class RequestLoggingMiddleware:
                     started=started,
                     raw_request_body=bytes(captured_body),
                     request_body_truncated=body_truncated,
-                    request_size=request_size,
+                    request_size=max(request_size, declared_request_size),
                     status_code=status_code,
+                    via_tunnel=via_tunnel,
                     raw_response_headers=raw_response_headers,
                     raw_response_body=bytes(captured_response_body),
                     response_body_truncated=response_body_truncated,
@@ -498,6 +546,7 @@ class RequestLoggingMiddleware:
         request_body_truncated: bool,
         request_size: int,
         status_code: int,
+        via_tunnel: str,
         raw_response_headers: list[tuple[str, str]],
         raw_response_body: bytes,
         response_body_truncated: bool,
@@ -530,6 +579,7 @@ class RequestLoggingMiddleware:
             "timestamp_utc": timestamp_utc,
             "client_ip": client_ip[:100],
             "host": host[:MAX_HOST_CHARS],
+            "via_tunnel": via_tunnel,
             "method": method[:16],
             "path": path[:MAX_PATH_CHARS],
             "query_string": masked_query,

@@ -25,6 +25,50 @@ function formatBytes(bytes) {
   return `${(size / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+const VIA_LABELS = {
+  cloudflare: "Cloudflare Tunnel",
+  direct: "Direct LAN",
+};
+
+function isLoopbackEndpoint(value) {
+  let text = String(value || "").trim().toLowerCase();
+  if (!text) return false;
+  if (text.startsWith("[")) {
+    const end = text.indexOf("]");
+    if (end > 0) text = text.slice(1, end);
+  } else if (text.split(":").length === 2) {
+    const [name, port] = text.split(":");
+    if (/^\d+$/.test(port)) text = name;
+  }
+  return text === "localhost"
+    || text === "::1"
+    || text === "::"
+    || text === "0.0.0.0"
+    || text.startsWith("127.")
+    || text.startsWith("::ffff:127.");
+}
+
+function displayEndpoint(value) {
+  const text = String(value || "").trim();
+  if (!text || isLoopbackEndpoint(text)) return "Unknown";
+  return text;
+}
+
+function viaKey(value) {
+  const via = String(value || "").trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(VIA_LABELS, via) ? via : "unknown";
+}
+
+function viaLabel(value) {
+  const key = viaKey(value);
+  return VIA_LABELS[key] || "Unknown";
+}
+
+function formatCapturedSize(bytes, captured) {
+  if (captured === false) return "Unknown";
+  return formatBytes(bytes);
+}
+
 function formatDuration(ms) {
   const value = Number(ms);
   if (!Number.isFinite(value)) return "—";
@@ -95,11 +139,11 @@ function RequestDetails({ log }) {
     .join("\n");
   return <div className="traffic-detail-body">
     <dl className="traffic-detail-grid">
-      <div><dt>Device IP</dt><dd className="mono">{log.client_ip || "—"}</dd></div>
-      <div><dt>Destination</dt><dd className="mono">{log.host || "SectorNova Learning Academy"}</dd></div>
+      <div><dt>Device IP</dt><dd className="mono">{displayEndpoint(log.client_ip)}</dd></div>
+      <div><dt>Destination</dt><dd className="mono">{displayEndpoint(log.host)}</dd></div>
       <div><dt>Method</dt><dd className="mono">{log.method || "—"}</dd></div>
       <div><dt>Timestamp</dt><dd className="mono">{log.timestamp_utc}</dd></div>
-      <div><dt>Size</dt><dd>{formatBytes(log.request_size)}</dd></div>
+      <div><dt>Size</dt><dd>{formatCapturedSize(log.request_size, log.size_captured)}</dd></div>
       <div><dt>Request ID</dt><dd className="mono">{log.request_id}</dd></div>
     </dl>
     <h3>Headers</h3>
@@ -122,10 +166,10 @@ function ResponseDetails({ log }) {
     <dl className="traffic-detail-grid">
       <div><dt>Status</dt><dd><span className={`traffic-status traffic-status-${statusClass(log.status_code)}`}>{log.status_code}</span></dd></div>
       <div><dt>Duration</dt><dd>{formatDuration(log.response_time_ms)}</dd></div>
-      <div><dt>Size</dt><dd>{formatBytes(log.response_size)}</dd></div>
+      <div><dt>Size</dt><dd>{formatCapturedSize(log.response_size, log.size_captured)}</dd></div>
       <div><dt>Content type</dt><dd className="mono">{contentType || "—"}</dd></div>
-      <div><dt>From</dt><dd className="mono">{log.host || "SectorNova Learning Academy"}</dd></div>
-      <div><dt>Device IP</dt><dd className="mono">{log.client_ip || "—"}</dd></div>
+      <div><dt>From</dt><dd className="mono">{displayEndpoint(log.host)}</dd></div>
+      <div><dt>Device IP</dt><dd className="mono">{displayEndpoint(log.client_ip)}</dd></div>
     </dl>
     <h3>Headers</h3>
     <pre className="traffic-code">{formatHeaders(log.response_headers) || "No response headers captured."}</pre>
@@ -287,27 +331,40 @@ export default function Traffic() {
       const responseTime = Number.isFinite(requestMillis)
         ? new Date(requestMillis + Number(log.response_time_ms || 0)).toISOString()
         : log.timestamp_utc;
+      const visitor = displayEndpoint(log.client_ip);
+      const academy = displayEndpoint(log.host);
+      const via = viaLabel(log.via_tunnel);
+      const viaKind = viaKey(log.via_tunnel);
+      const sizeKnown = log.size_captured !== false;
       list.push({
         key: `${log.request_id}-request`,
         kind: "request",
         log,
         time: log.timestamp_utc,
-        deviceIp: log.client_ip,
+        source: visitor,
+        destination: academy,
+        via,
+        viaKind,
         method: log.method,
         path: displayPath,
         status: null,
         size: log.request_size,
+        sizeKnown,
       });
       list.push({
         key: `${log.request_id}-response`,
         kind: "response",
         log,
         time: responseTime,
-        deviceIp: log.client_ip,
+        source: academy,
+        destination: visitor,
+        via,
+        viaKind,
         method: log.method,
         path: displayPath,
         status: log.status_code,
         size: log.response_size,
+        sizeKnown,
       });
     });
     return list;
@@ -350,10 +407,10 @@ export default function Traffic() {
       </div>
       <div className="traffic-filters">
         <label>
-          <span>Device IP</span>
+          <span>IP address</span>
           <input
-            aria-label="Filter by device IP"
-            placeholder="e.g. 192.168.1.50"
+            aria-label="Filter by Source or Destination IP"
+            placeholder="Source or Destination IP"
             value={ipFilter}
             onChange={(event) => setIpFilter(event.target.value)}
           />
@@ -365,7 +422,9 @@ export default function Traffic() {
           <thead>
             <tr>
               <th>Time</th>
-              <th>Device IP</th>
+              <th>Source</th>
+              <th>Destination</th>
+              <th>Via</th>
               <th>Direction</th>
               <th>Method</th>
               <th>Path</th>
@@ -388,14 +447,19 @@ export default function Traffic() {
               }}
             >
               <td className="traffic-time" title={formatFullTime(row.time)}>{formatTime(row.time)}</td>
-              <td className="mono traffic-ip" title={row.deviceIp}>{row.deviceIp}</td>
+              <td className="mono traffic-ip" title={row.source}>{row.source}</td>
+              <td className="mono traffic-ip" title={row.destination}>{row.destination}</td>
+              <td><span className={`traffic-via traffic-via-${row.viaKind}`}>{row.via}</span></td>
               <td><span className={`traffic-direction traffic-direction-${row.kind}`}>{row.kind === "request" ? "Incoming" : "Outgoing"}</span></td>
               <td><span className="traffic-method">{row.method}</span></td>
               <td className="mono traffic-path" title={row.path}>{row.path}</td>
               <td>{row.status != null
                 ? <span className={`traffic-status traffic-status-${statusClass(row.status)}`}>{row.status}</span>
                 : <span className="traffic-muted">—</span>}</td>
-              <td className="traffic-size" title={`${row.size} bytes`}>{formatBytes(row.size)}</td>
+              <td
+                className="traffic-size"
+                title={row.sizeKnown ? `${row.size} bytes` : "Size was not captured for this old record"}
+              >{formatCapturedSize(row.size, row.sizeKnown)}</td>
             </tr>)}
           </tbody>
         </table>
@@ -420,9 +484,9 @@ export default function Traffic() {
             <button className="traffic-drawer-close" onClick={() => setSelected(null)} aria-label="Close exchange details">×</button>
           </div>
           <div className="traffic-exchange-meta">
-            <span className="mono">{selected.log.client_ip}</span>
+            <span className="mono">{displayEndpoint(selected.log.client_ip)}</span>
             <span>↔</span>
-            <span className="mono">{selected.log.host || "SectorNova Learning Academy"}</span>
+            <span className="mono">{displayEndpoint(selected.log.host)}</span>
             <span className={`traffic-status traffic-status-${statusClass(selected.log.status_code)}`}>{selected.log.status_code}</span>
           </div>
           <div className="traffic-tabs" role="tablist" aria-label="Exchange details">

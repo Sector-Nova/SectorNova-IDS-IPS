@@ -103,7 +103,7 @@
 
 .traffic-table {
   width: 100%;
-  min-width: 960px;
+  min-width: 1160px;
   border-collapse: collapse;
   text-align: left;
 }
@@ -192,6 +192,25 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   color: #d7e1ef;
+}
+
+.traffic-via {
+  display: inline-flex;
+  align-items: center;
+  font: 10px "DM Mono", monospace;
+  white-space: nowrap;
+}
+
+.traffic-via-cloudflare {
+  color: #9dbcf7;
+}
+
+.traffic-via-direct {
+  color: #7de6cb;
+}
+
+.traffic-via-unknown {
+  color: #7f8ea3;
 }
 
 .traffic-direction {
