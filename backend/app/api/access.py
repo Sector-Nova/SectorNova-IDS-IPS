@@ -3,6 +3,7 @@ import json
 import ipaddress
 import os
 import socket
+import time
 from urllib.parse import unquote
 
 import psutil
@@ -11,9 +12,10 @@ from pydantic import BaseModel, Field
 
 from backend.app.api.auth import admin_user
 from backend.app.core.config import settings
-from backend.app.db.database import add_whitelist_ip, connection
+from backend.app.db.database import add_whitelist_ip, connection, remove_whitelist_ip
 from backend.app.services.network_inventory import (
     get_interfaces,
+    is_gateway_address,
     should_ignore_visitor_ip,
     startup_interface_urls,
 )
@@ -134,6 +136,34 @@ def _activity_from_event(event: dict) -> dict:
     }
 
 
+def _is_address_whitelisted(
+    address: str, whitelist_entries: list[str], host_addresses: set[str]
+) -> bool:
+    from backend.app.core.network import normalize_ip
+
+    normalized = normalize_ip(address)
+    if is_gateway_address(normalized):
+        return True
+    candidates = (
+        set(settings.whitelist_ips)
+        | set(settings.admin_ips)
+        | set(settings.known_nat_gateways)
+        | set(whitelist_entries)
+        | set(host_addresses)
+    )
+    try:
+        target = ipaddress.ip_address(normalized)
+    except ValueError:
+        return False
+    for candidate in candidates:
+        try:
+            if target in ipaddress.ip_network(str(candidate), strict=False):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 def _visitor_rows(tunnel_scope: str = "current") -> list[dict]:
     scope = _normalize_tunnel_scope(tunnel_scope)
     scope_clause, scope_params = _tunnel_scope_clause(scope)
@@ -180,8 +210,23 @@ def _visitor_rows(tunnel_scope: str = "current") -> list[dict]:
             "SELECT client_ip, COUNT(*) AS failures FROM login_attempts "
             "WHERE success = 0 AND portal = 'site' GROUP BY client_ip"
         ).fetchall()
+        from backend.app.core.network import normalize_ip
+
         blocked_ips = {
-            row["ip"] for row in conn.execute("SELECT ip FROM blocked_ips").fetchall()
+            normalize_ip(row["ip"])
+            for row in conn.execute(
+                "SELECT ip FROM blocked_ips "
+                "WHERE expires_at IS NULL OR expires_at > ?",
+                (time.time(),),
+            ).fetchall()
+        }
+        whitelist_entries = [
+            row["ip"] for row in conn.execute("SELECT ip FROM whitelist_ips").fetchall()
+        ]
+        managed_whitelist_ips = {
+            normalize_ip(str(entry))
+            for entry in whitelist_entries
+            if "/" not in str(entry)
         }
         suspicious_ips = {
             row["client_ip"]
@@ -189,6 +234,13 @@ def _visitor_rows(tunnel_scope: str = "current") -> list[dict]:
                 "SELECT DISTINCT client_ip FROM alerts WHERE client_ip IS NOT NULL"
             ).fetchall()
         }
+    from backend.app.services import network_inventory
+
+    host_addresses = {
+        address
+        for interface in network_inventory.get_interfaces()
+        for address in interface["ipv4"] + interface["ipv6"]
+    }
     failures_by_ip = {row["client_ip"]: row["failures"] for row in login_rows}
     result = []
     for group_events in grouped.values():
@@ -199,6 +251,23 @@ def _visitor_rows(tunnel_scope: str = "current") -> list[dict]:
         main_ip = ipv4_addresses[0] if ipv4_addresses else ipv6_addresses[0]
         device_id = (latest.get("device_id") or "").strip()
         via_tunnel = latest.get("via_tunnel") or "direct"
+        whitelisted = any(
+            _is_address_whitelisted(address, whitelist_entries, host_addresses)
+            for address in addresses
+        )
+        normalized_addresses = {
+            address: normalize_ip(address) for address in addresses
+        }
+        blocked_addresses = [] if whitelisted else [
+            address
+            for address in addresses
+            if normalized_addresses[address] in blocked_ips
+        ]
+        managed_whitelist_addresses = [
+            address
+            for address in addresses
+            if normalized_addresses[address] in managed_whitelist_ips
+        ]
         tunnel_hostname = (
             (latest.get("tunnel_hostname") or "").strip().lower().rstrip(".")
         )
@@ -225,10 +294,7 @@ def _visitor_rows(tunnel_scope: str = "current") -> list[dict]:
         failed_logins = sum(
             int(failures_by_ip.get(address, 0)) for address in addresses
         )
-        blocked = (
-            any(bool(event.get("blocked")) for event in group_events)
-            or any(address in blocked_ips for address in addresses)
-        )
+        blocked = bool(blocked_addresses)
         suspicious = any(address in suspicious_ips for address in addresses)
         item = {
             "client_ip": main_ip,
@@ -257,6 +323,9 @@ def _visitor_rows(tunnel_scope: str = "current") -> list[dict]:
                 6 if ipv6_addresses else latest.get("ip_version")
             ),
             "blocked": int(blocked),
+            "blocked_addresses": blocked_addresses,
+            "whitelisted": int(whitelisted),
+            "managed_whitelist_addresses": managed_whitelist_addresses,
             "behind_nat": int(any(
                 bool(event.get("behind_nat")) for event in group_events
             )),
@@ -273,7 +342,8 @@ def _visitor_rows(tunnel_scope: str = "current") -> list[dict]:
             "activities": [_activity_from_event(event) for event in group_events],
         }
         item["status"] = (
-            "blocked" if item["blocked"] or blocked
+            "allowed" if whitelisted
+            else "blocked" if blocked
             else "suspicious" if suspicious
             else "allowed"
         )
@@ -568,8 +638,28 @@ def whitelist(payload: WhitelistRequest) -> dict:
         normalized = normalize_ip(str(ipaddress.ip_address(payload.ip)))
     except ValueError as exc:
         raise HTTPException(status_code=422, detail="A valid IP address is required") from exc
-    add_whitelist_ip(normalized, payload.reason)
-    return {"ip": normalized, "whitelisted": True}
+    removed = add_whitelist_ip(normalized, payload.reason)
+    return {
+        "ip": normalized,
+        "whitelisted": True,
+        "blocked_removed": int(removed),
+        "status": "allowed",
+    }
+
+
+@router.delete("/whitelist/{ip}")
+def unwhitelist(ip: str) -> dict:
+    import ipaddress
+
+    try:
+        from backend.app.core.network import normalize_ip
+
+        normalized = normalize_ip(str(ipaddress.ip_address(unquote(ip))))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="A valid IP address is required") from exc
+    if not remove_whitelist_ip(normalized):
+        raise HTTPException(status_code=404, detail="IP is not in the whitelist")
+    return {"ip": normalized, "whitelisted": False, "removed": True}
 
 
 @router.get("/logins")

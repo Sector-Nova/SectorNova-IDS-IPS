@@ -16,7 +16,8 @@ from backend.app.core.security import (
 )
 from backend.app.db.database import add_user, connection, get_user
 from backend.app.services.access_analyzer import record_login_attempt
-from backend.app.utils.client_ip import resolve_client_identity
+from backend.app.services.access_control import is_token_revoked_for_ip
+from backend.app.utils.client_ip import request_client_ip, resolve_client_identity
 from backend.app.utils.device_id import device_id_from_headers
 from backend.app.utils.geoip import country_for_ip
 
@@ -111,6 +112,8 @@ def current_site_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
 ) -> dict:
     token = credentials.credentials if credentials else request.cookies.get("site_access_token")
+    if token and is_token_revoked_for_ip(token, request_client_ip(request)):
+        token = None
     username = decode_access_token(token, audience="site") if token else None
     user = get_user(username) if username else None
     if not user or user["role"] != "user":

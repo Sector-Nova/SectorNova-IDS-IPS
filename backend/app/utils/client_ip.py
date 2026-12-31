@@ -133,3 +133,34 @@ def _is_tailscale(address: str) -> bool:
         return False
 
 
+def request_client_ip(request: object) -> str:
+    """Resolve the client IP of an HTTP request consistently with the middleware."""
+    from backend.app.core.config import settings
+
+    scope = getattr(request, "scope", {}) or {}
+    state = scope.get("state") or {}
+    identity = state.get("network_identity") if isinstance(state, dict) else None
+    if isinstance(identity, dict) and identity.get("client_ip"):
+        return identity["client_ip"]
+    client = getattr(request, "client", None)
+    peer_ip = getattr(client, "host", None) or (client[0] if client else "unknown")
+    raw_headers = getattr(request, "headers", {}) or {}
+    headers = {str(key).lower(): str(value) for key, value in dict(raw_headers).items()}
+    return resolve_client_identity(
+        peer_ip, headers, settings.trusted_proxies, settings.tunnel_mode
+    ).client_ip
+
+
+def websocket_client_ip(websocket: object) -> str:
+    """Resolve the client IP of a WebSocket connection consistently with HTTP."""
+    from backend.app.core.config import settings
+
+    client = getattr(websocket, "client", None)
+    peer_ip = getattr(client, "host", None) or (client[0] if client else "unknown")
+    raw_headers = getattr(websocket, "headers", {}) or {}
+    headers = {str(key).lower(): str(value) for key, value in dict(raw_headers).items()}
+    return resolve_client_identity(
+        peer_ip, headers, settings.trusted_proxies, settings.tunnel_mode
+    ).client_ip
+
+

@@ -24,6 +24,13 @@ def _lookup(address: str) -> None:
         _pending.discard(address)
 
 
+def clear_cached(address: str) -> None:
+    address = normalize_ip(address)
+    with _lock:
+        _cache.pop(address, None)
+        _pending.discard(address)
+
+
 def resolve_cached(address: str) -> str | None:
     address = normalize_ip(address)
     try:

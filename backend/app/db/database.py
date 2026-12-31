@@ -188,6 +188,10 @@ def initialize_database() -> None:
                 reason TEXT NOT NULL,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
+            CREATE TABLE IF NOT EXISTS session_invalidations (
+                ip TEXT PRIMARY KEY,
+                revoked_before REAL NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS course_progress (
                 username TEXT NOT NULL,
                 course_slug TEXT NOT NULL,
@@ -397,6 +401,122 @@ def delete_user(user_id: int) -> bool:
         return conn.execute("DELETE FROM users WHERE id = ?", (user_id,)).rowcount > 0
 
 
+def _host_addresses() -> set[str]:
+    try:
+        from backend.app.services.network_inventory import get_interfaces
+
+        return {
+            address
+            for interface in get_interfaces()
+            for address in interface.get("ipv4", []) + interface.get("ipv6", [])
+        }
+    except Exception:
+        return set()
+
+
+def _address_matches_entries(client_ip: str, entries) -> bool:
+    import ipaddress
+
+    try:
+        target = ipaddress.ip_address(client_ip)
+    except ValueError:
+        return False
+    for candidate in entries:
+        try:
+            if target in ipaddress.ip_network(str(candidate), strict=False):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def is_block_protected(client_ip: str) -> bool:
+    """Loopback, host addresses, gateways and whitelisted/admin IPs are unblockable."""
+    import ipaddress
+
+    from backend.app.core.network import normalize_ip
+
+    normalized = normalize_ip(client_ip)
+    try:
+        parsed = ipaddress.ip_address(normalized)
+        if parsed.is_loopback or parsed.is_unspecified:
+            return True
+    except ValueError:
+        return True
+    if is_ip_whitelisted(normalized, _host_addresses()):
+        return True
+    from backend.app.services.network_inventory import is_gateway_address
+
+    return bool(is_gateway_address(normalized))
+
+
+def _is_whitelisted_in_connection(conn: sqlite3.Connection, client_ip: str) -> bool:
+    from backend.app.core.network import normalize_ip
+
+    normalized = normalize_ip(client_ip)
+    rows = conn.execute("SELECT ip FROM whitelist_ips").fetchall()
+    entries = (
+        set(settings.whitelist_ips)
+        | set(settings.admin_ips)
+        | set(settings.known_nat_gateways)
+        | {row["ip"] for row in rows}
+    )
+    return _address_matches_entries(normalized, entries)
+
+
+def _notify_blocked(ip: str, reason: str) -> None:
+    try:
+        from backend.app.services.access_control import notify_ip_blocked
+
+        notify_ip_blocked(ip, reason)
+    except Exception:
+        pass
+
+
+def _notify_allowed(ip: str, action: str) -> None:
+    try:
+        from backend.app.services.access_control import notify_ip_allowed
+
+        notify_ip_allowed(ip, action)
+    except Exception:
+        pass
+
+
+def _notify_admin_changed(ip: str, action: str, blocked: bool = False) -> None:
+    try:
+        from backend.app.services.access_control import notify_admin_changed
+
+        notify_admin_changed(ip, action, blocked)
+    except Exception:
+        pass
+
+
+def session_revoked_before(client_ip: str) -> float | None:
+    import ipaddress
+
+    try:
+        ipaddress.ip_address(client_ip)
+    except ValueError:
+        return None
+    with connection() as conn:
+        row = conn.execute(
+            "SELECT revoked_before FROM session_invalidations WHERE ip = ?",
+            (client_ip,),
+        ).fetchone()
+    return float(row["revoked_before"]) if row else None
+
+
+def _invalidate_sessions_in_connection(
+    conn: sqlite3.Connection, client_ip: str, now: float
+) -> None:
+    conn.execute(
+        "INSERT INTO session_invalidations (ip, revoked_before) VALUES (?, ?) "
+        "ON CONFLICT(ip) DO UPDATE SET revoked_before = "
+        "MAX(session_invalidations.revoked_before, excluded.revoked_before)",
+        (client_ip, now),
+    )
+
+
 def expire_temporary_blocks(now: float | None = None) -> int:
     """Delete temporary blocks whose expiry has passed; return rows removed."""
     now = time.time() if now is None else float(now)
@@ -408,21 +528,59 @@ def expire_temporary_blocks(now: float | None = None) -> int:
         return int(cursor.rowcount or 0)
 
 
+def purge_protected_blocks() -> int:
+    """Remove legacy block rows for whitelisted, host, gateway, or local addresses."""
+    with connection() as conn:
+        rows = [row["ip"] for row in conn.execute("SELECT ip FROM blocked_ips").fetchall()]
+    removed = 0
+    for address in rows:
+        if is_block_protected(address):
+            with connection() as conn:
+                removed += conn.execute(
+                    "DELETE FROM blocked_ips WHERE ip = ?", (address,)
+                ).rowcount
+    return int(removed or 0)
+
+
 def list_blocked_ips() -> list[dict]:
     expire_temporary_blocks()
+    purge_protected_blocks()
     with connection() as conn:
         return [dict(row) for row in conn.execute("SELECT * FROM blocked_ips ORDER BY created_at DESC")]
 
 
-def set_blocked_ip(ip: str, reason: str, expires_at: float | None = None) -> None:
+def _delete_blocked_matches(conn: sqlite3.Connection, normalized: str) -> int:
+    from backend.app.core.network import normalize_ip
+
+    rows = conn.execute("SELECT ip FROM blocked_ips").fetchall()
+    stored_addresses = [
+        row["ip"] for row in rows if normalize_ip(row["ip"]) == normalized
+    ]
+    for stored in stored_addresses:
+        conn.execute("DELETE FROM blocked_ips WHERE ip = ?", (stored,))
+    return len(stored_addresses)
+
+
+def set_blocked_ip(ip: str, reason: str, expires_at: float | None = None) -> bool:
+    from backend.app.core.network import normalize_ip
+
+    normalized = normalize_ip(ip)
     initialize_database()
+    if is_block_protected(normalized):
+        return False
+    current = time.time()
     with connection() as conn:
+        if _is_whitelisted_in_connection(conn, normalized):
+            return False
         conn.execute(
             "INSERT INTO blocked_ips (ip, reason, expires_at, source) VALUES (?, ?, ?, 'manual') "
             "ON CONFLICT(ip) DO UPDATE SET reason = excluded.reason, "
             "expires_at = excluded.expires_at, source = 'manual'",
-            (ip, reason, expires_at),
+            (normalized, reason, expires_at),
         )
+        _invalidate_sessions_in_connection(conn, normalized, current)
+    _notify_blocked(normalized, reason)
+    return True
 
 
 def set_temporary_block(
@@ -432,28 +590,45 @@ def set_temporary_block(
     alert_id: int | None = None,
     source: str = "ids2025-policy",
     now: float | None = None,
-) -> float:
+) -> float | None:
     """Insert/refresh a temporary block in the application blocklist only.
 
-    This never touches host firewall rules. Returns the expiry epoch seconds.
+    This never touches host firewall rules. Whitelisted/protected addresses are
+    refused. Returns the expiry epoch seconds, or None when the IP is protected.
     """
+    from backend.app.core.network import normalize_ip
+
+    normalized = normalize_ip(ip)
     initialize_database()
+    if is_block_protected(normalized):
+        return None
     current = time.time() if now is None else float(now)
     expires_at = current + max(1, int(seconds))
     with connection() as conn:
+        if _is_whitelisted_in_connection(conn, normalized):
+            return None
         conn.execute(
             "INSERT INTO blocked_ips (ip, reason, expires_at, source, alert_id) "
             "VALUES (?, ?, ?, ?, ?) "
             "ON CONFLICT(ip) DO UPDATE SET reason = excluded.reason, "
             "expires_at = excluded.expires_at, source = excluded.source, alert_id = excluded.alert_id",
-            (ip, reason, expires_at, source, alert_id),
+            (normalized, reason, expires_at, source, alert_id),
         )
+        _invalidate_sessions_in_connection(conn, normalized, current)
+    _notify_blocked(normalized, reason)
     return expires_at
 
 
 def remove_blocked_ip(ip: str) -> bool:
+    from backend.app.core.network import normalize_ip
+
+    normalized = normalize_ip(ip)
+    expire_temporary_blocks()
     with connection() as conn:
-        return conn.execute("DELETE FROM blocked_ips WHERE ip = ?", (ip,)).rowcount > 0
+        removed = _delete_blocked_matches(conn, normalized) > 0
+    if removed:
+        _notify_allowed(normalized, "unblocked")
+    return removed
 
 
 def login_lockout_until(username: str, client_ip: str, now: float) -> float | None:
@@ -503,9 +678,12 @@ def clear_login_failures(username: str, client_ip: str) -> None:
 
 
 def is_ip_blocked(client_ip: str) -> bool:
+    from backend.app.core.network import normalize_ip
+
+    normalized = normalize_ip(client_ip)
     with connection() as conn:
         row = conn.execute(
-            "SELECT expires_at FROM blocked_ips WHERE ip = ?", (client_ip,)
+            "SELECT expires_at FROM blocked_ips WHERE ip = ?", (normalized,)
         ).fetchone()
     if row is None:
         return False
@@ -516,46 +694,55 @@ def is_ip_blocked(client_ip: str) -> bool:
 
 
 def is_ip_whitelisted(client_ip: str, host_addresses: set[str] | None = None) -> bool:
-    import ipaddress
+    from backend.app.core.network import normalize_ip
     from backend.app.services.network_inventory import is_gateway_address
 
+    normalized = normalize_ip(client_ip)
     candidates = set(settings.whitelist_ips) | set(settings.admin_ips)
     candidates.update(settings.known_nat_gateways)
     candidates.update(host_addresses or set())
-    if is_gateway_address(client_ip):
+    if is_gateway_address(normalized):
         return True
-    try:
-        target = ipaddress.ip_address(client_ip)
-    except ValueError:
-        return False
-    for candidate in candidates:
-        try:
-            if target in ipaddress.ip_network(candidate, strict=False):
-                return True
-        except ValueError:
-            try:
-                if target == ipaddress.ip_address(candidate):
-                    return True
-            except ValueError:
-                continue
+    if _address_matches_entries(normalized, candidates):
+        return True
     with connection() as conn:
         rows = conn.execute("SELECT ip FROM whitelist_ips").fetchall()
-    for row in rows:
-        try:
-            if target in ipaddress.ip_network(row["ip"], strict=False):
-                return True
-        except ValueError:
-            continue
-    return False
+    return _address_matches_entries(normalized, [row["ip"] for row in rows])
 
 
-def add_whitelist_ip(ip: str, reason: str) -> None:
+def add_whitelist_ip(ip: str, reason: str) -> int:
+    """Whitelist an address and remove every block for it in one transaction."""
+    from backend.app.core.network import normalize_ip
+
+    normalized = normalize_ip(ip)
+    initialize_database()
     with connection() as conn:
         conn.execute(
             "INSERT INTO whitelist_ips (ip, reason) VALUES (?, ?) "
             "ON CONFLICT(ip) DO UPDATE SET reason = excluded.reason",
-            (ip, reason),
+            (normalized, reason),
         )
+        removed = _delete_blocked_matches(conn, normalized)
+    _notify_allowed(normalized, "whitelisted")
+    return removed
+
+
+def remove_whitelist_ip(ip: str) -> bool:
+    """Remove an administrator-managed whitelist entry for an address."""
+    from backend.app.core.network import normalize_ip
+
+    normalized = normalize_ip(ip)
+    with connection() as conn:
+        rows = conn.execute("SELECT ip FROM whitelist_ips").fetchall()
+        matched = [
+            row["ip"] for row in rows if normalize_ip(row["ip"]) == normalized
+        ]
+        for stored in matched:
+            conn.execute("DELETE FROM whitelist_ips WHERE ip = ?", (stored,))
+    removed = bool(matched)
+    if removed:
+        _notify_admin_changed(normalized, "whitelist_removed", False)
+    return removed
 
 
 def record_access_log(event: dict) -> int:

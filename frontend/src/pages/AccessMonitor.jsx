@@ -266,7 +266,6 @@ export default function AccessMonitor() {
     if (results[3].status === "fulfilled") next.activity = results[3].value.data;
     else failures.push(describeRefreshError("network activity", results[3].reason));
     next.notice = failures.length ? `Live refresh failed: ${failures.join("; ")}` : "";
-    if (detailOpenRef.current) return;
     applyRefreshPayload(next);
   }, [filters, applyRefreshPayload]);
 
@@ -402,18 +401,68 @@ export default function AccessMonitor() {
   const rows = filtered.slice(page * pageSize, (page + 1) * pageSize);
   const time = (value) => value ? new Date(value * 1000).toLocaleString() : "—";
 
+  async function refreshSelectedVisitor() {
+    await refresh();
+    const scope = encodeURIComponent(filters.tunnel_scope || "current");
+    const { data } = await client.get(
+      `/api/admin/access/visitors/${encodeURIComponent(selectedVisitorKey)}?tunnel_scope=${scope}`,
+    );
+    setDetail(data);
+  }
+
   async function addAction(path, message) {
     const targetIp = detail?.client_ip || selectedVisitorLabel;
     if (!targetIp || !selectedVisitorKey) return;
     try {
       await client.post(path, { ip: targetIp, reason: `${message} from Access Monitor` });
-      setNotice(`${targetIp} ${message.toLowerCase()}.`);
-      await refresh();
-      const { data } = await client.get(`/api/admin/access/visitors/${encodeURIComponent(selectedVisitorKey)}`);
-      setDetail(data);
+      setNotice(`${targetIp} ${message === "Block" ? "blocked" : "whitelisted"}.`);
+      await refreshSelectedVisitor();
     } catch (error) {
       setNotice(error.response?.data?.detail || `Could not ${message.toLowerCase()} this address.`);
     }
+  }
+
+  async function runAddressAction(targets, request, successMessage, fallbackError) {
+    if (!targets.length || !selectedVisitorKey) return;
+    try {
+      const results = await Promise.allSettled(
+        targets.map((ip) => request(ip)),
+      );
+      const failed = results.find(
+        (result) => result.status === "rejected" && result.reason?.response?.status !== 404,
+      );
+      if (failed) throw failed.reason;
+      setNotice(successMessage(targets));
+      await refreshSelectedVisitor();
+    } catch (error) {
+      setNotice(error.response?.data?.detail || fallbackError);
+    }
+  }
+
+  async function unblockAction() {
+    const targetIp = detail?.client_ip || selectedVisitorLabel;
+    const targets = (detail?.blocked_addresses?.length
+      ? detail.blocked_addresses
+      : [targetIp]).filter(Boolean);
+    await runAddressAction(
+      targets,
+      (ip) => client.delete(`/api/admin/prevention/blocked/${encodeURIComponent(ip)}`),
+      (ips) => `${ips.join(", ")} unblocked.`,
+      "Could not unblock this address.",
+    );
+  }
+
+  async function unwhitelistAction() {
+    const targetIp = detail?.client_ip || selectedVisitorLabel;
+    const targets = (detail?.managed_whitelist_addresses?.length
+      ? detail.managed_whitelist_addresses
+      : [targetIp]).filter(Boolean);
+    await runAddressAction(
+      targets,
+      (ip) => client.delete(`/api/admin/access/whitelist/${encodeURIComponent(ip)}`),
+      (ips) => `${ips.join(", ")} removed from the whitelist.`,
+      "Could not remove this address from the whitelist.",
+    );
   }
 
   async function loadDiagnostics() {
@@ -489,7 +538,7 @@ export default function AccessMonitor() {
       </tbody></table>{!activity.length && <div className="empty">No non-HTTP connection attempts have been observed.</div>}</div>
     </section>
     {selectedVisitorKey && createPortal(<div className="access-drawer-backdrop" onClick={closeVisitor}><aside className="access-drawer" role="dialog" aria-modal="true" aria-label="Visitor timeline" onClick={(event) => event.stopPropagation()}><button className="access-close" onClick={closeVisitor} aria-label="Close visitor timeline">×</button><div className="eyebrow">VISITOR TIMELINE</div><h2 className="mono">{detail?.client_ip || selectedVisitorLabel || selectedVisitorKey}</h2>
-      {detail ? <><div className="access-device-addresses"><p><span>IPv4</span><b className="mono">{(detail.ipv4_addresses || []).join(", ") || "—"}</b></p><p><span>IPv6</span><b className="mono">{(detail.ipv6_addresses || []).join(", ") || "—"}</b></p></div><p>Status: <b>{detail.status}</b> · Risk: <b>{detail.risk_score}</b> · Network: {NETWORK_LABELS[detail.network_type] || detail.network_type}</p><p>Via: {VIA_LABELS[detail.via_tunnel] || "Direct"} · Country: {detail.country || "not available"}{!isCloudflareTunnel(detail.via_tunnel) && <> · Peer: <span className="mono">{detail.last_peer_ip}</span></>}</p>{detail.behind_nat && <p className="access-nat-warning">{detail.unknown_source_note}</p>}{isCloudflareTunnel(detail.via_tunnel) ? <><p>Interface: {CLOUDFLARE_TUNNEL_LABEL} · Destination: <span className="mono">{detail.tunnel_hostname || "Unknown"}</span></p><h3>{LOCAL_HOP_LABEL}</h3><p>Peer: <span className="mono">{detail.last_peer_ip || NOT_AVAILABLE}</span> · Destination IP: <span className="mono">{detail.last_dest_ip || NOT_AVAILABLE}</span></p><p>Interface: {(detail.interfaces_seen_on || []).join(", ") || "unknown"}</p></> : <p>Interface(s): {detail.interfaces_seen_on.join(", ") || "unknown"}</p>}<p>Reverse DNS: {detail.reverse_dns || "not resolved"} · Source MAC: {detail.source_mac || "not in ARP cache"}</p><div className="access-drawer-actions"><button className="quiet-button" onClick={() => addAction("/api/admin/prevention/blocked", "Block")}>Block IP</button><button className="secondary-button" onClick={() => addAction("/api/admin/access/whitelist", "Whitelist")}>Whitelist IP</button></div>
+      {detail ? <><div className="access-device-addresses"><p><span>IPv4</span><b className="mono">{(detail.ipv4_addresses || []).join(", ") || "—"}</b></p><p><span>IPv6</span><b className="mono">{(detail.ipv6_addresses || []).join(", ") || "—"}</b></p></div><p>Status: <b>{detail.status}</b>{detail.whitelisted ? " (whitelisted)" : ""} · Risk: <b>{detail.risk_score}</b> · Network: {NETWORK_LABELS[detail.network_type] || detail.network_type}</p><p>Via: {VIA_LABELS[detail.via_tunnel] || "Direct"} · Country: {detail.country || "not available"}{!isCloudflareTunnel(detail.via_tunnel) && <> · Peer: <span className="mono">{detail.last_peer_ip}</span></>}</p>{detail.behind_nat && <p className="access-nat-warning">{detail.unknown_source_note}</p>}{isCloudflareTunnel(detail.via_tunnel) ? <><p>Interface: {CLOUDFLARE_TUNNEL_LABEL} · Destination: <span className="mono">{detail.tunnel_hostname || "Unknown"}</span></p><h3>{LOCAL_HOP_LABEL}</h3><p>Peer: <span className="mono">{detail.last_peer_ip || NOT_AVAILABLE}</span> · Destination IP: <span className="mono">{detail.last_dest_ip || NOT_AVAILABLE}</span></p><p>Interface: {(detail.interfaces_seen_on || []).join(", ") || "unknown"}</p></> : <p>Interface(s): {detail.interfaces_seen_on.join(", ") || "unknown"}</p>}<p>Reverse DNS: {detail.reverse_dns || "not resolved"} · Source MAC: {detail.source_mac || "not in ARP cache"}</p><div className="access-drawer-actions"><button className="quiet-button" disabled={Boolean(detail.whitelisted)} title={detail.whitelisted ? "Whitelisted addresses cannot be blocked. Remove it from the whitelist first." : undefined} onClick={() => addAction("/api/admin/prevention/blocked", "Block")}>Block IP</button>{detail.blocked ? <button className="quiet-button" onClick={unblockAction}>Unblock IP</button> : null}<button className="secondary-button" onClick={() => addAction("/api/admin/access/whitelist", "Whitelist")}>Whitelist IP</button>{detail.managed_whitelist_addresses?.length ? <button className="secondary-button" onClick={unwhitelistAction}>Remove from whitelist</button> : null}</div>{detail.whitelisted ? <p className="muted">Whitelisted addresses are always allowed and cannot be blocked.</p> : null}
         <h3>Matching alerts</h3>{detail.alerts.map((alert) => <p key={alert.id} className="access-drawer-alert">{alert.message}</p>)}{!detail.alerts.length && <p className="muted">No matching alerts.</p>}
         <h3>Academy activities</h3>{detail.timeline.length ? <div className="access-activity-table-wrap"><table className="access-activity-table"><thead><tr><th>TIME</th><th>METHOD</th><th>PAGE</th><th>STATUS</th></tr></thead><tbody>{detail.timeline.map((event) => <tr key={event.id} className="access-activity-timeline-row" tabIndex={0} title={`${event.client_ip || "—"} · Open activity details`} onClick={(clickEvent) => { clickEvent.stopPropagation(); openActivity(event); }} onKeyDown={(keyEvent) => { if (keyEvent.key === "Enter" || keyEvent.key === " ") { keyEvent.preventDefault(); openActivity(event); } }}><td>{time(event.timestamp)}</td><td><b>{event.method || "—"}</b></td><td className="mono">{event.path || "—"}</td><td>{event.status_code ?? "—"}</td></tr>)}</tbody></table></div> : <p className="muted">No device activity yet</p>}
       </> : <p>Loading visitor history…</p>}</aside></div>, document.body)}

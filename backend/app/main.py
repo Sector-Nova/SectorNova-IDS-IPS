@@ -39,6 +39,12 @@ from backend.app.db.database import (
     prune_request_logs,
 )
 from backend.app.services.access_analyzer import analyze_access_event
+from backend.app.services.access_control import (
+    ACCESS_BLOCKED_CLOSE_CODE,
+    ACCESS_BLOCKED_HEADER,
+    BLOCKED_MESSAGE,
+    is_token_revoked_for_ip,
+)
 from backend.app.services.connection_monitor import (
     start_connection_monitor,
     stop_connection_monitor,
@@ -74,7 +80,9 @@ def _scope_headers(scope: dict) -> dict[str, str]:
     }
 
 
-def _identity(headers: dict[str, str]) -> tuple[str | None, dict | None, bool]:
+def _identity(
+    headers: dict[str, str], client_ip: str = ""
+) -> tuple[str | None, dict | None, bool]:
     authorization = headers.get("authorization", "")
     scheme, _, token = authorization.partition(" ")
     if scheme.lower() != "bearer":
@@ -88,6 +96,8 @@ def _identity(headers: dict[str, str]) -> tuple[str | None, dict | None, bool]:
         logger.info("Ignored malformed request cookies while identifying the visitor.")
     if not token:
         token = cookies.get("admin_access_token").value if cookies.get("admin_access_token") else ""
+    if token and is_token_revoked_for_ip(token, client_ip):
+        token = ""
     username = decode_access_token(token, audience="admin") if token else None
     user = get_user(username) if username else None
     if not user:
@@ -96,11 +106,40 @@ def _identity(headers: dict[str, str]) -> tuple[str | None, dict | None, bool]:
             if cookies.get("site_access_token")
             else ""
         )
+        if site_token and is_token_revoked_for_ip(site_token, client_ip):
+            site_token = ""
         username = decode_access_token(site_token, audience="site") if site_token else None
         user = get_user(username) if username else None
     if not user:
         username = None
     return username, user, bool(user and user["role"] == "admin")
+
+
+def _host_addresses() -> set[str]:
+    return {
+        address
+        for interface in get_interfaces()
+        for address in interface["ipv4"] + interface["ipv6"]
+    }
+
+
+def _is_client_blocked(client_ip: str) -> bool:
+    return (
+        not is_ip_whitelisted(client_ip, _host_addresses())
+        and is_ip_blocked(client_ip)
+    )
+
+
+def _blocked_response() -> HTMLResponse:
+    return HTMLResponse(
+        BLOCKED_MESSAGE,
+        status_code=403,
+        headers={
+            ACCESS_BLOCKED_HEADER: "1",
+            "Connection": "close",
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 class PublicRateLimitMiddleware:
@@ -168,18 +207,20 @@ class RequestPolicyMiddleware:
     async def __call__(self, scope, receive, send):
         if scope["type"] == "websocket":
             path = scope.get("path", "")
-            if self._is_admin_path(path):
-                peer = scope.get("client")
-                peer_ip = peer[0] if peer else "unknown"
-                client_ip = resolve_client_identity(
-                    peer_ip,
-                    _scope_headers(scope),
-                    settings.trusted_proxies,
-                    settings.tunnel_mode,
-                ).client_ip
-                if not is_admin_address_allowed(client_ip):
-                    await send({"type": "websocket.close", "code": 4404})
-                    return
+            peer = scope.get("client")
+            peer_ip = peer[0] if peer else "unknown"
+            client_ip = resolve_client_identity(
+                peer_ip,
+                _scope_headers(scope),
+                settings.trusted_proxies,
+                settings.tunnel_mode,
+            ).client_ip
+            if _is_client_blocked(client_ip):
+                await send({"type": "websocket.close", "code": ACCESS_BLOCKED_CLOSE_CODE})
+                return
+            if self._is_admin_path(path) and not is_admin_address_allowed(client_ip):
+                await send({"type": "websocket.close", "code": 4404})
+                return
             await self.application(scope, receive, send)
             return
         if scope["type"] != "http":
@@ -191,27 +232,18 @@ class RequestPolicyMiddleware:
         client_ip = resolve_client_identity(
             peer_ip, headers, settings.trusted_proxies, settings.tunnel_mode
         ).client_ip
-        host_addresses = {
-            address
-            for interface in get_interfaces()
-            for address in interface["ipv4"] + interface["ipv6"]
-        }
-        blocked = (
-            not is_ip_whitelisted(client_ip, host_addresses)
-            and is_ip_blocked(client_ip)
-        )
+        blocked = _is_client_blocked(client_ip)
         path = scope.get("path", "")
+        if blocked:
+            response = _blocked_response()
+            await response(scope, receive, send)
+            return
         if self._is_admin_path(path) and not is_admin_address_allowed(client_ip):
             response = HTMLResponse("Not found", status_code=404)
             await response(scope, receive, send)
             return
-        _, user, _ = _identity(headers)
-        if blocked:
-            response = HTMLResponse(
-                "Access blocked by SectorNova Security System",
-                status_code=403,
-            )
-        elif path.startswith("/admin") and path != "/admin/login" and user and user["role"] == "user":
+        _, user, _ = _identity(headers, client_ip)
+        if path.startswith("/admin") and path != "/admin/login" and user and user["role"] == "user":
             response = RedirectResponse("/", status_code=303)
         elif path.startswith("/admin") and path != "/admin/login" and not user:
             response = RedirectResponse("/admin/login", status_code=303)
@@ -268,7 +300,7 @@ class AccessLoggingMiddleware:
             else "visitor"
         )
         country = country_for_ip(client_ip)
-        username, _, is_admin = _identity(headers)
+        username, _, is_admin = _identity(headers, client_ip)
         path = scope.get("path", "")
         query_string = scope.get("query_string", b"").decode("latin-1")
         portal = (
@@ -289,15 +321,7 @@ class AccessLoggingMiddleware:
                 .strip().lower() == "https"
             )
         )
-        host_addresses = {
-            address
-            for interface in get_interfaces()
-            for address in interface["ipv4"] + interface["ipv6"]
-        }
-        blocked = (
-            not is_ip_whitelisted(client_ip, host_addresses)
-            and is_ip_blocked(client_ip)
-        )
+        blocked = _is_client_blocked(client_ip)
         scope.setdefault("state", {})["network_identity"] = {
             "peer_ip": peer_ip,
             "forwarded_headers": {
@@ -375,6 +399,7 @@ class AccessLoggingMiddleware:
 
 
 app.add_middleware(PublicRateLimitMiddleware)
+app.add_middleware(RequestPolicyMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
@@ -383,7 +408,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["Authorization", "Content-Type"],
 )
-app.add_middleware(RequestPolicyMiddleware)
 app.add_middleware(AccessLoggingMiddleware)
 app.add_middleware(RequestLoggingMiddleware)
 
@@ -440,6 +464,18 @@ def system_interfaces(_: dict = Depends(admin_user)) -> list[dict]:
 @app.get("/api/health")
 def health() -> dict:
     return {"status": "ok"}
+
+
+@app.get("/api/access-status")
+def access_status(request: Request) -> dict:
+    client_ip = request.scope.get("state", {}).get("network_identity", {}).get("client_ip", "")
+    return {
+        "blocked": False,
+        "ip": client_ip,
+        "whitelisted": bool(
+            client_ip and is_ip_whitelisted(client_ip, _host_addresses())
+        ),
+    }
 
 
 @app.get("/api/whoami-debug")

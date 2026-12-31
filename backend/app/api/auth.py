@@ -26,6 +26,8 @@ from backend.app.db.database import (
 )
 from backend.app.db.schemas import LoginRequest, PasswordChange
 from backend.app.services.access_analyzer import record_login_attempt
+from backend.app.services.access_control import is_token_revoked_for_ip
+from backend.app.utils.client_ip import request_client_ip
 
 router = APIRouter(prefix="/api/admin/auth", tags=["admin-auth"])
 bearer = HTTPBearer(auto_error=False)
@@ -44,6 +46,8 @@ def current_user(
     )
     if not token:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
+    if is_token_revoked_for_ip(token, request_client_ip(request)):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session was invalidated")
     username = decode_access_token(token)
     user = get_user(username) if username else None
     if not user and token:

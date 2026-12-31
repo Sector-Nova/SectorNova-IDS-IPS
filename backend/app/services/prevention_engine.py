@@ -19,7 +19,7 @@ import time
 from typing import Any
 
 from backend.app.core.config import settings
-from backend.app.db.database import is_ip_whitelisted, set_temporary_block
+from backend.app.db.database import is_block_protected, set_temporary_block
 
 
 def automatic_blocking_enabled() -> bool:
@@ -109,7 +109,7 @@ def apply_prevention(
     else:
         effective_dry_run = bool(dry_run)
     normalized_ip = _valid_ip(client_ip)
-    protected = bool(is_ip_whitelisted(normalized_ip)) if normalized_ip else False
+    protected = bool(is_block_protected(normalized_ip)) if normalized_ip else False
     blocking_reason = reason or (
         f"IDS2025 policy: {label} confidence {float(confidence):.3f} >= {decision['threshold']:.3f}"
         if decision["high_confidence"]
@@ -148,6 +148,10 @@ def apply_prevention(
         source="ids2025-policy",
         now=now if now is not None else time.time(),
     )
+    if expires_at is None:
+        result["executed"] = "skipped_whitelisted"
+        result["whitelisted"] = True
+        return result
     result["executed"] = "blocked_temporary"
     result["blocked"] = True
     result["expires_at"] = expires_at

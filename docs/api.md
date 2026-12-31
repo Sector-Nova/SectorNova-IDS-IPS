@@ -45,7 +45,8 @@ Except for administrator login, the routes below require a token issued for an a
 | GET | `/api/admin/access/logins` | Login attempts |
 | GET | `/api/admin/access/stats` | Request/login/alert counters |
 | GET | `/api/admin/access/alerts` | Web-rule alerts |
-| POST | `/api/admin/access/whitelist` | Add an address to the app whitelist |
+| POST | `/api/admin/access/whitelist` | Whitelist an address and remove its block entries transactionally |
+| DELETE | `/api/admin/access/whitelist/{ip}` | Remove an administrator-managed whitelist entry |
 | GET | `/api/admin/system/interfaces` | Host interface inventory |
 | WS | `/api/admin/ws/alerts?token=...` | Authenticated demo alert stream |
 | WS | `/api/ws/access?token=...` | Authenticated live visitor event stream |

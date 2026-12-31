@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect } from "react";
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from "react-router-dom";
 import Academy from "./pages/Academy";
+import AccessBlockedGuard from "./components/AccessBlockedGuard";
 import { BRAND_NAME, ACADEMY_NAME } from "./config/brand";
 
 const AdminPortal = lazy(() => import("./AdminPortal"));
@@ -28,11 +29,13 @@ function PageTitle() {
 }
 
 export default function App() {
-  return <BrowserRouter>
-    <PageTitle />
-    <Routes>
-      <Route path="/admin/*" element={<AdminEntry />} />
-      <Route path="*" element={<Academy />} />
-    </Routes>
-  </BrowserRouter>;
+  return <AccessBlockedGuard>
+    <BrowserRouter>
+      <PageTitle />
+      <Routes>
+        <Route path="/admin/*" element={<AdminEntry />} />
+        <Route path="*" element={<Academy />} />
+      </Routes>
+    </BrowserRouter>
+  </AccessBlockedGuard>;
 }

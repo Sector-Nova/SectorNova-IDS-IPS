@@ -1,5 +1,6 @@
 """Password hashing and signed access tokens."""
 from datetime import datetime, timedelta, timezone
+import time
 
 import bcrypt
 from jose import JWTError, jwt
@@ -59,10 +60,25 @@ def create_access_token(subject: str, audience: str = "admin") -> str:
         minutes=settings.jwt_access_token_minutes
     )
     return jwt.encode(
-        {"sub": subject, "aud": audience, "exp": expires},
+        {
+            "sub": subject,
+            "aud": audience,
+            "iat": time.time(),
+            "exp": expires,
+        },
         settings.jwt_secret_key,
         algorithm=ALGORITHM,
     )
+
+
+def token_issued_at(token: str) -> float | None:
+    """Return the issued-at timestamp from a token without trusting it for auth."""
+    try:
+        claims = jwt.get_unverified_claims(token)
+        value = claims.get("iat")
+        return float(value) if value is not None else None
+    except (JWTError, TypeError, ValueError):
+        return None
 
 
 def decode_access_token(token: str, audience: str = "admin") -> str | None:
